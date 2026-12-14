@@ -50,6 +50,12 @@ ferroid = { version = "3", features = ["ulid", "thread-rng", "base32"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1.8.0", features = ["v4"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustix = { version = "1", features = ["fs", "process"] }
+
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4", optional = true }
 

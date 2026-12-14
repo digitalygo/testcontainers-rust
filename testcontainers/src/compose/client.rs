@@ -16,6 +16,7 @@ impl ComposeClient {
     }
 
     pub(super) async fn new_containerised(options: ContainerisedComposeOptions) -> Result<Self> {
+        crate::core::client::require_docker("Docker Compose")?;
         Ok(ComposeClient::Containerised(Box::new(
             containerised::ContainerisedComposeCli::new(options).await?,
         )))
@@ -44,6 +45,7 @@ pub(super) trait ComposeInterface {
 
 impl ComposeInterface for ComposeClient {
     async fn up(&self, command: UpCommand) -> Result<()> {
+        crate::core::client::require_docker("Docker Compose")?;
         match self {
             ComposeClient::Local(client) => client.up(command).await,
             ComposeClient::Containerised(client) => client.up(command).await,
@@ -51,6 +53,7 @@ impl ComposeInterface for ComposeClient {
     }
 
     async fn down(&self, command: DownCommand) -> Result<()> {
+        crate::core::client::require_docker("Docker Compose")?;
         match self {
             ComposeClient::Local(client) => client.down(command).await,
             ComposeClient::Containerised(client) => client.down(command).await,

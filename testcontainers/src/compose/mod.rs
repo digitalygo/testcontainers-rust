@@ -227,6 +227,7 @@ impl DockerCompose {
     /// ```
     pub async fn with_auto_client(options: impl Into<AutoComposeOptions>) -> Result<Self> {
         let (local, containerised) = options.into().into_parts();
+        crate::core::client::require_docker("Docker Compose")?;
         if local_compose_available().await {
             let client = Arc::new(client::ComposeClient::new_local(local.into_parts()));
             Ok(Self::new(client))

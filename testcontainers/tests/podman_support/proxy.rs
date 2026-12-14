@@ -1,0 +1,196 @@
+//! One HTTP request per upstream connection. Never tunnel a second request, even
+//! if the client pipelines it. Only a successful exec upgrade becomes a tunnel.
+use std::{
+    io::{self, BufRead, BufReader, Read, Write},
+    net::Shutdown,
+    os::unix::net::{UnixListener, UnixStream},
+    path::Path,
+    sync::{Arc, Mutex},
+    thread,
+    time::Duration,
+};
+
+use super::{socket, API};
+
+#[derive(Default)]
+pub struct Trace {
+    calls: Mutex<Vec<(String, u16)>>,
+    pub pause: Mutex<bool>,
+    pub paused: Mutex<bool>,
+}
+
+impl Trace {
+    pub fn listen(path: &Path, reply: Option<String>) -> Arc<Self> {
+        let listener = UnixListener::bind(path).unwrap();
+        let trace = Arc::new(Self::default());
+        let weak = Arc::downgrade(&trace);
+        listener.set_nonblocking(true).unwrap();
+        thread::spawn(move || loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    let Some(trace) = weak.upgrade() else { break };
+                    let reply = reply.clone();
+                    thread::spawn(move || {
+                        // Clients may disconnect from log streams at any point.
+                        let _ = trace.forward(socket, reply);
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock && weak.strong_count() > 0 => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        });
+        trace
+    }
+
+    pub fn count(&self, suffix: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(route, _)| route.ends_with(suffix))
+            .count()
+    }
+
+    pub fn check(&self) {
+        assert_eq!(self.count("rejected"), 0);
+        assert!(self.count("/info") > 0);
+    }
+
+    fn record(&self, route: String, status: u16) {
+        eprintln!("{route} -> {status}");
+        self.calls.lock().unwrap().push((route, status));
+    }
+
+    fn forward(&self, mut client: UnixStream, reply: Option<String>) -> io::Result<()> {
+        let timeout = Some(Duration::from_secs(90));
+        client.set_read_timeout(timeout)?;
+        client.set_write_timeout(timeout)?;
+        let mut input = BufReader::new(client.try_clone()?);
+        let request = line(&mut input)?;
+        let mut fields = request.split_ascii_whitespace();
+        let method = fields.next().unwrap_or_default();
+        let path = fields.next().unwrap_or_default().split('?').next().unwrap();
+        if !path.starts_with(&format!("{API}/"))
+            || path.to_ascii_lowercase().replace("%2e", ".").contains("..")
+            || !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "DELETE")
+        {
+            self.record("rejected".into(), 403);
+            return client.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            );
+        }
+        let route = format!("{method} {path}");
+        let mut headers = Vec::new();
+        let mut length = 0;
+        let mut chunked = false;
+        let mut upgrade = false;
+        loop {
+            let header = line(&mut input)?;
+            if header == "\r\n" {
+                break;
+            }
+            let (name, value) = header.split_once(':').ok_or(io::ErrorKind::InvalidData)?;
+            match name.to_ascii_lowercase().as_str() {
+                "connection" => continue,
+                "content-length" => {
+                    length = value
+                        .trim()
+                        .parse()
+                        .map_err(|_| io::ErrorKind::InvalidData)?
+                }
+                "transfer-encoding" => chunked = value.trim().eq_ignore_ascii_case("chunked"),
+                "upgrade" => upgrade = path.contains("/exec/") && path.ends_with("/start"),
+                _ => {}
+            }
+            headers.extend_from_slice(header.as_bytes());
+        }
+        if let Some(reply) = reply {
+            self.record(route, 200);
+            return write!(client, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}", reply.len());
+        }
+        let mut upstream = UnixStream::connect(socket())?;
+        upstream.set_read_timeout(timeout)?;
+        upstream.set_write_timeout(timeout)?;
+        upstream.write_all(request.as_bytes())?;
+        upstream.write_all(&headers)?;
+        let connection = if upgrade { "Upgrade" } else { "close" };
+        write!(upstream, "Connection: {connection}\r\n\r\n")?;
+        if chunked {
+            loop {
+                let size = line(&mut input)?;
+                let n =
+                    u64::from_str_radix(size.trim(), 16).map_err(|_| io::ErrorKind::InvalidData)?;
+                upstream.write_all(size.as_bytes())?;
+                io::copy(&mut input.by_ref().take(n), &mut upstream)?;
+                if line(&mut input)? != "\r\n" {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                upstream.write_all(b"\r\n")?;
+                if n == 0 {
+                    break;
+                }
+            }
+        } else {
+            io::copy(&mut input.by_ref().take(length), &mut upstream)?;
+        }
+        let mut response = BufReader::new(upstream.try_clone()?);
+        let status_line = line(&mut response)?;
+        let status = status_line
+            .split_ascii_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or(io::ErrorKind::InvalidData)?;
+        self.record(route, status);
+        if path.ends_with("/containers/create") && status == 201 && *self.pause.lock().unwrap() {
+            *self.paused.lock().unwrap() = true;
+            while *self.pause.lock().unwrap() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        client.write_all(status_line.as_bytes())?;
+        // Propagate cancellation even if a followed log stream goes silent.
+        thread::spawn(move || {
+            if upgrade && status == 101 {
+                let _ = io::copy(&mut input, &mut upstream);
+            } else {
+                let _ = input.read(&mut [0]);
+            }
+            let _ = upstream.shutdown(Shutdown::Both);
+        });
+        let result = io::copy(&mut response, &mut client);
+        let _ = client.shutdown(Shutdown::Both);
+        result.map(|_| ())
+    }
+}
+
+#[test]
+fn recorder_rejects_compatibility_and_never_tunnels_keep_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("guard");
+    let trace = Trace::listen(&path, Some("{}".into()));
+    for route in ["/_ping", "/v1.41/containers/json", "/v5.4.2/libpod/../info"] {
+        let mut client = UnixStream::connect(&path).unwrap();
+        write!(client, "GET {route} HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 403"));
+    }
+    let mut client = UnixStream::connect(&path).unwrap();
+    write!(client, "GET {API}/info?private HTTP/1.1\r\nConnection: keep-alive\r\n\r\nGET /_ping HTTP/1.1\r\n\r\n").unwrap();
+    let mut response = String::new();
+    client.read_to_string(&mut response).unwrap();
+    assert!(response.ends_with("Connection: close\r\nContent-Length: 2\r\n\r\n{}"));
+    assert_eq!(trace.count("/info"), 1);
+    assert_eq!(trace.count("rejected"), 3);
+}
+
+fn line(reader: &mut impl BufRead) -> io::Result<String> {
+    let mut line = String::new();
+    Read::by_ref(reader).take(65536).read_line(&mut line)?;
+    if !line.ends_with("\r\n") {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(line)
+}

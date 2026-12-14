@@ -70,12 +70,15 @@ impl Drop for CreatedContainerGuard {
         async_drop::async_drop(async move {
             log::trace!("Container {id} did not finish startup, cleaning up");
             match command {
-                env::Command::Remove => match client.rm(&id).await {
+                env::Command::Remove => match client.cleanup(&id).await {
                     // a container that is still there stays registered, so that the watchdog
                     // can still remove it on a termination signal
-                    Ok(()) => {
+                    Ok(()) =>
+                    {
                         #[cfg(feature = "watchdog")]
-                        crate::watchdog::unregister(&id);
+                        if !client.is_podman() {
+                            crate::watchdog::unregister(&id);
+                        }
                     }
                     Err(e) => {
                         log::error!("Failed to remove container with unfinished startup: {e}");
@@ -148,9 +151,22 @@ where
             .map_err(ClientError::from)?;
 
         #[cfg(feature = "host-port-exposure")]
-        let host_port_exposure = HostPortExposure::setup(&mut container_req).await?;
+        let host_port_exposure = {
+            if container_req.host_port_exposures().is_some() {
+                crate::core::client::require_docker("host port exposure")?;
+            }
+            HostPortExposure::setup(&mut container_req).await?
+        };
 
         let client = Client::lazy_client().await?;
+        #[cfg(target_os = "linux")]
+        client.validate_podman_request(&container_req)?;
+
+        #[cfg(feature = "reusable-containers")]
+        let reusable = container_req.reuse() != crate::ReuseDirective::Never;
+        #[cfg(not(feature = "reusable-containers"))]
+        let reusable = false;
+        let managed = !reusable && client.config.command() == crate::core::env::Command::Remove;
         let mut create_options: Option<CreateContainerOptions> = None;
 
         let extra_hosts: Vec<_> = container_req
@@ -182,6 +198,9 @@ where
                 ])
                 .filter(|(_, value): &(_, String)| !value.is_empty()),
         );
+
+        #[cfg(all(target_os = "linux", feature = "reusable-containers"))]
+        let labels = client.podman_reuse_labels(&container_req, labels);
 
         #[cfg(feature = "reusable-containers")]
         {
@@ -226,7 +245,11 @@ where
                         client.start_container(&container_info.id).await?;
                     }
 
-                    let network = container_req.networks.resolve(&client).await?;
+                    let network = if client.is_podman() {
+                        Vec::new()
+                    } else {
+                        container_req.networks.resolve(&client).await?
+                    };
 
                     return Ok(ContainerAsync::construct(
                         container_info.id,
@@ -272,7 +295,15 @@ where
             });
         }
 
-        let network = container_req.networks.resolve(&client).await?;
+        let network = if client.is_podman() {
+            #[cfg(target_os = "linux")]
+            client
+                .prepare_podman_networks(container_req.networks(), managed)
+                .await?;
+            Vec::new()
+        } else {
+            container_req.networks.resolve(&client).await?
+        };
         container_req.networks.configure_network_mode(&mut config);
 
         let mut options_builder: Option<CreateContainerOptionsBuilder> = None;
@@ -420,7 +451,7 @@ where
 
         // create the container with options
         let create_result = client
-            .create_container(create_options.clone(), config.clone())
+            .create_container(create_options.clone(), config.clone(), managed)
             .await;
         let container_id = match create_result {
             Ok(id) => Ok(id),
@@ -435,7 +466,9 @@ where
                         container_req.platform().clone(),
                     )
                     .await?;
-                client.create_container(create_options, config).await
+                client
+                    .create_container(create_options, config, managed)
+                    .await
             }
             res => res,
         }?;
@@ -443,6 +476,9 @@ where
         // removes the container again if starting it fails or times out
         let mut guard =
             CreatedContainerGuard::new(container_id.clone(), client.clone(), network.clone());
+        if client.is_podman() && !managed {
+            guard.disarm();
+        }
         container_req
             .networks
             .connect_remaining(&client, &container_id, primary_network.as_deref())
@@ -457,7 +493,7 @@ where
         }
 
         #[cfg(feature = "watchdog")]
-        if client.config.command() == crate::core::env::Command::Remove {
+        if !client.is_podman() && client.config.command() == crate::core::env::Command::Remove {
             crate::watchdog::register(&client, container_id.clone());
         }
 
@@ -465,19 +501,11 @@ where
             .startup_timeout()
             .unwrap_or(DEFAULT_STARTUP_TIMEOUT);
 
-        #[cfg(feature = "reusable-containers")]
-        let cleanup_until_ready = matches!(
-            container_req.reuse(),
-            crate::ReuseDirective::Always | crate::ReuseDirective::CurrentSession
-        );
-        #[cfg(not(feature = "reusable-containers"))]
-        let cleanup_until_ready = false;
-
         tokio::time::timeout(startup_timeout, async {
             client.start_container(&container_id).await?;
             // Normal handles own cleanup after start. Reusable handles skip cleanup,
             // so keep the guard until their complete initial setup succeeds.
-            if !cleanup_until_ready {
+            if !reusable {
                 guard.disarm();
             }
 

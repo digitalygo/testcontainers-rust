@@ -79,7 +79,14 @@ impl LogStream {
                 };
             }
             let mut output = self;
-            while let Some(chunk) = output.next().await {
+            loop {
+                // A silent attached exec may never send another frame. Release
+                // its connection when the caller drops both output streams.
+                let chunk = tokio::select! {
+                    _ = async { stdout_tx.closed().await; stderr_tx.closed().await; } => break,
+                    chunk = output.next() => chunk,
+                };
+                let Some(chunk) = chunk else { break };
                 match chunk {
                     Ok(LogFrame::StdOut(message)) => {
                         handle_error!(stdout_tx.send(Ok(message)));

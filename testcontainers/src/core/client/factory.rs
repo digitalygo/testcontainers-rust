@@ -2,7 +2,26 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use tokio::sync::Mutex;
 
-use crate::core::client::{Client, ClientError};
+use crate::core::{
+    client::{Client, ClientError},
+    env::ConfigurationError,
+};
+
+fn podman_selected() -> Result<bool, ClientError> {
+    match std::env::var("TESTCONTAINERS_PROVIDER") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value == "docker" => Ok(false),
+        Ok(value) if value == "podman" => Ok(true),
+        _ => Err(ConfigurationError::InvalidProvider.into()),
+    }
+}
+
+pub(crate) fn require_docker(operation: &'static str) -> Result<(), ClientError> {
+    if podman_selected()? {
+        return Err(ClientError::UnsupportedPodman(operation));
+    }
+    Ok(())
+}
 
 // We use `Weak` in order not to prevent `Drop` of being called.
 // Instead, we re-create the client if it was dropped and asked one more time.
@@ -12,6 +31,12 @@ static DOCKER_CLIENT: OnceLock<Mutex<Weak<Client>>> = OnceLock::new();
 impl Client {
     /// Returns a client instance, reusing already created or initializing a new one.
     pub(crate) async fn lazy_client() -> Result<Arc<Client>, ClientError> {
+        if podman_selected()? {
+            #[cfg(target_os = "linux")]
+            return super::podman::client().await;
+            #[cfg(not(target_os = "linux"))]
+            return Err(ClientError::UnsupportedPodman("non-Linux host"));
+        }
         let mut guard = DOCKER_CLIENT
             .get_or_init(|| Mutex::new(Weak::new()))
             .lock()
@@ -37,5 +62,6 @@ impl Client {
 ///
 /// This method returns a lazily-created client, reusing an existing one if available.
 pub async fn docker_client_instance() -> Result<bollard::Docker, ClientError> {
-    Client::lazy_client().await.map(|c| c.bollard.clone())
+    require_docker("raw Docker client")?;
+    Client::lazy_client().await?.docker().cloned()
 }

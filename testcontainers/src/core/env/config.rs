@@ -10,6 +10,8 @@ use crate::core::env::GetEnvValue;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigurationError {
+    #[error("invalid TESTCONTAINERS_PROVIDER: expected docker or podman")]
+    InvalidProvider,
     #[error("invalid DOCKER_HOST: {0}")]
     InvalidDockerHost(String),
     #[error("invalid TESTCONTAINERS_HOST_OVERRIDE: {0}")]
@@ -109,35 +111,44 @@ impl Config {
         Self::load_from_env_config::<E>().await
     }
 
-    async fn load_from_env_config<E>() -> Result<Self, ConfigurationError>
-    where
-        E: GetEnvValue,
-    {
-        let host = E::get_env_value("DOCKER_HOST");
-        let tls_verify = E::get_env_value("DOCKER_TLS_VERIFY").map(|v| v == "1");
-        let cert_path = E::get_env_value("DOCKER_CERT_PATH").map(PathBuf::from);
+    fn common<E: GetEnvValue>() -> Result<Self, ConfigurationError> {
         let command = E::get_env_value("TESTCONTAINERS_COMMAND")
             .filter(|v| !v.trim().is_empty())
             .map(|v| v.parse())
             .transpose()?;
-        let platform = E::get_env_value("DOCKER_DEFAULT_PLATFORM").filter(|v| !v.trim().is_empty());
         let host_override = E::get_env_value("TESTCONTAINERS_HOST_OVERRIDE")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
             .map(|v| url::Host::parse(&v).map_err(|_| ConfigurationError::InvalidHostOverride(v)))
             .transpose()?;
 
+        Ok(Self {
+            command,
+            host_override,
+            ..Self::default()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn podman() -> Result<Self, ConfigurationError> {
+        Self::common::<super::Os>()
+    }
+
+    async fn load_from_env_config<E: GetEnvValue>() -> Result<Self, ConfigurationError> {
+        let common = Self::common::<E>()?;
+        let host = E::get_env_value("DOCKER_HOST");
+        let tls_verify = E::get_env_value("DOCKER_TLS_VERIFY").map(|v| v == "1");
+        let cert_path = E::get_env_value("DOCKER_CERT_PATH").map(PathBuf::from);
+        let platform = E::get_env_value("DOCKER_DEFAULT_PLATFORM").filter(|v| !v.trim().is_empty());
         let docker_auth_config = read_docker_auth_config::<E>().await;
 
         Ok(Config {
             host,
-            tc_host: None,
-            host_override,
-            command,
             tls_verify,
             cert_path,
             docker_auth_config,
             platform,
+            ..common
         })
     }
 
