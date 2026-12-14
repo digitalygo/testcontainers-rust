@@ -658,7 +658,10 @@ fn attachments(s: Attachments, seen: &mut HashSet<Attachments>) -> usize {
     edges
 }
 
+mod build;
+
 fn main() {
+    build::check();
     let mut resources = HashSet::new();
     let resource_edges = attachments(
         Attachments {

@@ -51,10 +51,12 @@ The supported fields are:
 
 - `services`: one to 16 services. Service and logical resource names use lowercase
   DNS labels up to 63 characters, excluding `localhost`.
-- `image`: required, with a dotted registry host, no registry port and an explicit
+- `image`: required unless the service uses `build`. Use a dotted registry host, no registry port and an explicit
   tag. The historical fixture `testcontainers/helloworld:1.3.0` alone expands
   to `docker.io/testcontainers/helloworld:1.3.0`. Missing images are pulled by
   Podman. Image volume declarations are rejected to avoid anonymous storage.
+- `build`: a local context string or a map containing `context` and optionally
+  `dockerfile`. See [Private builds](#private-builds) before using it.
 - `ports`: string list, for example `['80']` for a dynamic loopback port or
   `['127.0.0.1:18080:80/tcp']` for a fixed one. TCP only, optional `/tcp`,
   no ranges or duplicate targets. Image `EXPOSE` does not publish ports.
@@ -96,13 +98,13 @@ names across jobs. A shared volume exposes its contents to attached services;
 normal engine initialization and writes through writable mounts still apply.
 
 Use remove mode and configure options before `up()`. Native projects always
-remove their managed volumes and keep images. `up()` rejects `with_remove_volumes(false)`
+remove their managed volumes and keep caller images. `up()` rejects `with_remove_volumes(false)`
 or `with_remove_images(true)` before allocation. Once the project starts or
 cleanup is pending, these calls log a warning and do not change the policy.
 `down()` reports the cleanup result, not an option error. An error does not
 mean resources were retained: some or all may already have been deleted.
 
-There is no build, forced pull, image removal, retention, include, anchor,
+There is no forced pull, caller image removal, retention, include, anchor,
 alias, directive, YAML tag (including `!reset` and `!override`), `container_name`,
 privilege or other Compose field support. Duplicate mapping keys fail.
 Set `with_wait(false)` for one-shot services. Otherwise every service must be
@@ -119,6 +121,69 @@ up to 75 seconds for the project's helper to confirm removal. A timeout or
 incomplete cleanup returns an error. Cancellation, failed startup, drop and
 process death trigger asynchronous cleanup, subject to the same daemon and
 ownership limits as other managed native resources.
+
+### Private builds
+
+Use `build: ./app` for `app/Dockerfile` or
+`build: {context: app, dockerfile: recipes/web}` for `app/recipes/web`.
+The context starts at the canonical directory of the first Compose file, even
+when a later file supplies the build. Specify `build` only once per service.
+Combining `image` and `build` fails, including across files. Inline recipes,
+URLs, build arguments, labels, secrets, targets, cache and other options fail.
+Native mode builds each output afresh, including with default options.
+`with_build(true)` requires at least one build. The engine can fetch missing
+bases. Builds count against the project's 60-second startup deadline.
+
+Use a small, stable directory containing only files safe to send. **All included
+files, including dotfiles, go to the daemon.** Native mode adds no other host
+paths, build arguments, environment or credentials to the archive. Use only a
+trusted project, recipe and rootless service. Context checks do not isolate
+recipe execution, network access, daemon configuration or registry credentials.
+
+- Linux `openat2` and procfs are required. The SDK pins the project directory,
+  rejects symlinks and mount crossings below it and includes only directories
+  and regular files with one link. Do not edit the tree during collection.
+- Use `.` for the context root or simple relative paths with optional leading
+  `./`. Each path has at most 12 components and 99 ASCII bytes after that
+  prefix. Components contain letters, digits, `.`, `_` or `-`, never `.` or
+  `..` alone. Recipe names cannot be `-` or end in `.in`.
+- One optional UTF-8 `.dockerignore` or `.containerignore` at the context root
+  may contain blank lines, `#` comments starting in column one and literal
+  root-relative paths, one per line. Matching directories exclude their entire
+  subtree before payload reads. No wildcards, negation, whitespace in rules,
+  leading or trailing slashes, recipe-specific ignores or exclusions of the
+  recipe or ignore file. Keep the ignore file within 16 KiB.
+- Each context allows 512 visited entries, counting excluded names but not
+  descendants of excluded directories. Each included file may be at most 4 MiB.
+  The tar and recipe header together must fit 8 MiB per build, 16 MiB per
+  project. Native build responses must fit 16 MiB and 4,096 newline-delimited
+  events of at most 64 KiB each. Errors omit context paths and build output.
+
+The helper checks a random `localhost/tc-…:private` tag, records intent before
+posting the archive and verifies the returned full image ID, exclusive tag,
+image session label and independent build marker. Services use the ID, not the
+tag. Private means per build, not hidden from other users of the socket. Do
+not retag, share or replace these images. Libpod has no atomic tag reservation
+or conditional delete. This assumes independent jobs and stable identities
+between inspection and mutation.
+
+After all project containers are confirmed absent, cleanup rechecks ownership
+and requests removal of that ID alone without force or parent pruning. It needs
+a successful batch report and confirmed absence by ID and tag. A lost build
+reply stays pending even if lookup returns 404. The helper can reconcile a late
+exact match during its 60-second cleanup window. Ambiguity, extra tags, refusal,
+late commits or daemon failure can leave outputs behind. The helper does not
+prune bases, cache, intermediate images or other server-side build artifacts.
+
+### Volume retention decision
+
+For reuse today, supply a caller-owned external volume. Docker's
+`with_remove_volumes(false)` covers both `down()` and drop. Libpod 5.4.2 cannot
+transfer or relabel a managed volume, and external admission rejects its session
+label. A future option is a separate explicit teardown API that returns an
+acknowledged caller-owned volume handle after all containers are gone and the
+engine confirms ownership transfer. That needs engine support before adoption.
+Until then, failed startup, drop and owner death keep normal crash cleanup.
 
 ## Installation
 

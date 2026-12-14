@@ -7,6 +7,7 @@ pub enum Value<'a> {
     Array(Vec<Self>),
     String(&'a str),
     Null,
+    Zero,
     Other,
 }
 
@@ -124,6 +125,7 @@ impl<'a> Parser<'a> {
             if self.take("null") {
                 return Some(Value::Null);
             }
+            let literal = self.0;
             if !(self.take("true") || self.take("false")) {
                 self.take("-");
                 if !self.take("0") {
@@ -139,7 +141,11 @@ impl<'a> Parser<'a> {
                     self.digits()?;
                 }
             }
-            Some(Value::Other)
+            Some(if literal.strip_prefix('0') == Some(self.0) {
+                Value::Zero
+            } else {
+                Value::Other
+            })
         }
     }
 }

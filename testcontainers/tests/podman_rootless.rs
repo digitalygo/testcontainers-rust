@@ -644,6 +644,10 @@ fn fixture() -> anyhow::Result<()> {
                 | "resources-fail"
                 | "resources-cancel" => native_compose::resources(&dir, &mode).await?,
                 #[cfg(feature = "docker-compose")]
+                "compose-build" | "compose-build-cancel" | "compose-build-kill" => {
+                    native_compose::builds(&dir, &mode, &name).await?
+                }
+                #[cfg(feature = "docker-compose")]
                 "compose" | "compose-cancel" | "compose-fail" | "compose-health"
                 | "compose-log-eof" | "compose-merge" => native_compose::run(&dir, &mode).await?,
                 "http" => http(&name, &dir).await?,

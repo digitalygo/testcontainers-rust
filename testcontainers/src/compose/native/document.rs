@@ -44,6 +44,7 @@ fn document(input: &str) -> Option<Yaml> {
 pub(super) struct Service {
     pub name: String,
     pub image: String,
+    pub build: Option<super::context::Build>,
     pub command: Option<Vec<String>>,
     pub env: Vec<String>,
     pub ports: BTreeMap<u16, u16>,
@@ -54,6 +55,7 @@ pub(super) struct Service {
 #[derive(Default)]
 struct Fragment {
     image: Option<String>,
+    build: Option<super::context::Build>,
     command: Option<Vec<String>>,
     env: BTreeMap<String, String>,
     ports: BTreeMap<u16, u16>,
@@ -172,7 +174,10 @@ impl Fragment {
     fn merge(&mut self, spec: &Yaml) -> Option<()> {
         for (field, value) in spec.as_hash()? {
             match field.as_str()? {
-                "image" => self.image = Some(image(value)?),
+                "image" if self.build.is_none() => self.image = Some(image(value)?),
+                "build" if self.image.is_none() && self.build.is_none() => {
+                    self.build = Some(super::context::Build::parse(value)?);
+                }
                 "command" => {
                     let command = strings(value)?;
                     if command[0].is_empty() {
@@ -350,7 +355,12 @@ pub(super) fn parse(files: &[String], vars: &HashMap<String, String>) -> Option<
         ready.insert(name.clone());
         ordered.push(Service {
             name,
-            image: service.image?,
+            image: match (&service.build, service.image) {
+                (Some(_), None) => String::new(), // Filled only from verified build output.
+                (None, Some(image)) => image,
+                _ => return None,
+            },
+            build: service.build,
             command: service.command,
             env: service
                 .env

@@ -87,7 +87,7 @@ reserves `org.testcontainers.rust.podman.session`, `org.testcontainers.rust.podm
 `org.testcontainers.rust.podman.image` and `org.testcontainers.session-id` in
 native requests. These labels are metadata, not secrets.
 
-Native mode supports only the [image-backed Compose subset](docker_compose.md#native-rootless-podman).
+Native mode supports only the [Compose subset with tagged images and bounded local builds](docker_compose.md#native-rootless-podman).
 It does not support the raw Bollard client, Docker
 host config modifiers, platform overrides, privileged mode, user or cgroup
 namespace overrides, Docker security options, ulimits, device requests, host

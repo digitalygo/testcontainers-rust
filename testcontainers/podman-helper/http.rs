@@ -99,7 +99,12 @@ pub fn request(
         .recv_timeout(timeout)
         .map_err(|_| io::ErrorKind::TimedOut)??;
     let mut stream = Deadline(socket, end);
-    write!(stream, "{method} /v5.4.2/libpod/{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n", body.len())?;
+    let mime = if route.starts_with("build?") {
+        "application/x-tar"
+    } else {
+        "application/json"
+    };
+    write!(stream, "{method} /v5.4.2/libpod/{route} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\r\n", body.len())?;
     stream.write_all(body)?;
     response(BufReader::new(stream))
 }
@@ -170,6 +175,11 @@ fn response(mut input: impl BufRead) -> io::Result<Reply> {
             let size = usize::from_str_radix(line.strip_suffix("\r\n").ok_or(invalid)?, 16)
                 .map_err(|_| invalid)?;
             if size == 0 {
+                let mut end = [0; 2];
+                input.read_exact(&mut end)?;
+                if end != *b"\r\n" {
+                    return Err(invalid.into());
+                }
                 break;
             }
             if size > MAX - body.len() {

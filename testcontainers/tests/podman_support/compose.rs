@@ -4,6 +4,10 @@ use testcontainers::compose::{AutoComposeOptions, ContainerisedComposeOptions, D
 
 use super::*;
 
+#[path = "builds.rs"]
+mod build_tests;
+pub(super) use build_tests::builds;
+
 #[path = "resources.rs"]
 mod resource_tests;
 pub(super) use resource_tests::resources;
@@ -35,6 +39,7 @@ pub(super) async fn preflight() -> anyhow::Result<()> {
     ] {
         assert!(DockerCompose::with_auto_client(options).await.is_err());
     }
+    fs::write(&path, include_str!("../test-compose.yml"))?;
     let mut images = auto().await?;
     images.with_remove_images(true);
     let mut volumes = auto().await?;

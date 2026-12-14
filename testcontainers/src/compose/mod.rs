@@ -214,7 +214,7 @@ impl DockerCompose {
     /// Create a new docker compose with automatic client selection.
     ///
     /// On Linux, `TESTCONTAINERS_PROVIDER=podman` selects the restricted native
-    /// image-backed subset without probing Docker. Otherwise the local client
+    /// subset for tagged images and local build contexts without probing Docker. Otherwise the local client
     /// is selected when `docker compose` is available, or the
     /// containerised client is used.
     ///
@@ -374,7 +374,9 @@ impl DockerCompose {
         Ok(())
     }
 
-    /// Build images before starting services (default: false)
+    /// Build images before starting services (default: false).
+    /// Native Podman always builds private outputs for `build` services. Setting
+    /// this to true requires at least one such service.
     pub fn with_build(mut self, build: bool) -> Self {
         self.build = build;
         self
@@ -416,12 +418,12 @@ impl DockerCompose {
     }
 
     /// Remove images when dropping the docker compose or not.
-    /// Native Podman requires keeping images at `up()`. After allocation,
-    /// requests to remove images log a warning and have no effect.
+    /// Native Podman rejects true at `up()` and ignores later changes. It
+    /// preserves caller images and cleans up only verified private build outputs.
     pub fn with_remove_images(&mut self, remove_images: bool) -> &mut Self {
         #[cfg(target_os = "linux")]
         if remove_images && self.native_cleanup_fixed() {
-            log::warn!("native Compose cleanup is fixed: images will still be kept");
+            log::warn!("native Compose cleanup is fixed: caller images will still be kept");
             return self;
         }
         self.remove_images = remove_images;

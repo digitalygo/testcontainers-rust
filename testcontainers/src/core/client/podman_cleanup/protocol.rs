@@ -34,6 +34,13 @@ impl Endpoint {
 pub(crate) const LABEL: &str = "org.testcontainers.rust.podman.session";
 // Private helper reply, never a Libpod HTTP status.
 pub(crate) const COLLISION: u16 = 1;
+// Project-only command: validated relative recipe, LF, bounded ustar bytes.
+#[allow(dead_code)] // SDK without the Compose feature
+pub(crate) const BUILD: u16 = 4;
+// Image labels can be inherited by unrelated containers. Never grant them
+// authority in the container discovery namespace.
+#[allow(dead_code)]
+pub(crate) const IMAGE_SESSION: &str = "org.testcontainers.rust.podman.build-session";
 pub(crate) const MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]

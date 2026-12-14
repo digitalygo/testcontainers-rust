@@ -1,4 +1,7 @@
 //! One project, one private Libpod client. No label discovery or shared runner cache.
+mod context;
+#[cfg(test)]
+mod context_tests;
 mod document;
 mod interpolate;
 #[cfg(test)]
@@ -16,7 +19,7 @@ use super::*;
 use crate::core::client::ClientError;
 
 pub(super) fn unsupported() -> ComposeError {
-    ClientError::UnsupportedPodman("Compose requires matching file lists, remove mode, default volume removal, no build/pull/image removal or project directory").into()
+    ClientError::UnsupportedPodman("Compose requires matching file lists, remove mode, default volume removal, no forced pull/image removal or project directory").into()
 }
 
 fn failure(stage: &'static str) -> ComposeError {
@@ -53,9 +56,10 @@ async fn read_plan(
     let invalid = || failure("invalid or unsupported native Compose document or file");
     let mut remaining = document::MAX_BYTES;
     let mut files = Vec::new();
+    let mut first = None;
     for path in paths {
         // O_NONBLOCK prevents a FIFO from wedging the filesystem worker before fstat.
-        let file = tokio::fs::OpenOptions::new()
+        let mut file = tokio::fs::OpenOptions::new()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
             .open(path)
@@ -65,14 +69,26 @@ async fn read_plan(
             return Err(invalid());
         }
         let mut text = String::new();
-        file.take(remaining as u64 + 1)
+        (&mut file)
+            .take(remaining as u64 + 1)
             .read_to_string(&mut text)
             .await
             .map_err(|_| invalid())?;
         remaining = remaining.checked_sub(text.len()).ok_or_else(invalid)?;
+        if first.is_none() {
+            first = Some(file.into_std().await);
+        }
         files.push(text);
     }
-    document::parse(&files, vars).ok_or_else(invalid)
+    let plan = document::parse(&files, vars).ok_or_else(invalid)?;
+    if !plan.iter().any(|s| s.build.is_some()) {
+        return Ok(plan);
+    }
+    let first = first.ok_or_else(invalid)?;
+    tokio::task::spawn_blocking(move || context::prepare(first, plan))
+        .await
+        .map_err(|_| invalid())?
+        .map_err(|_| invalid())
 }
 
 type Project = (Arc<Client>, HashMap<String, RawContainer>);
@@ -98,7 +114,7 @@ pub(super) async fn up(stack: &mut DockerCompose, paths: &[PathBuf]) -> Result<P
     if stack.docker_client.is_some() || stack.native_cleanup.is_some() {
         return Err(failure("native Compose project already started or closing"));
     }
-    if stack.build || stack.pull || stack.remove_images || !stack.remove_volumes {
+    if stack.pull || stack.remove_images || !stack.remove_volumes {
         return Err(unsupported());
     }
     let deadline = Duration::from_secs(60);
@@ -113,6 +129,9 @@ pub(super) async fn up(stack: &mut DockerCompose, paths: &[PathBuf]) -> Result<P
     }
     timeout(deadline, async {
         let mut plan = read_plan(paths, &stack.env_vars).await?;
+        if stack.build && !plan.iter().any(|s| s.build.is_some()) {
+            return Err(unsupported());
+        }
         if stack
             .wait_strategies
             .keys()
@@ -137,6 +156,17 @@ pub(super) async fn up(stack: &mut DockerCompose, paths: &[PathBuf]) -> Result<P
         let mut images = HashMap::new();
         let mut health_checks = std::collections::HashSet::new();
         for service in &mut plan {
+            if let Some(build) = service.build.take() {
+                let (id, health) = client
+                    .project_build(build.frame)
+                    .await
+                    .map_err(|_| failure("native Compose private image build failed"))?;
+                if health {
+                    health_checks.insert(service.name.clone());
+                }
+                service.image = id;
+                continue;
+            }
             if !images.contains_key(&service.image) {
                 let resolved = client.project_image(&service.image).await.map_err(|_| {
                     failure(

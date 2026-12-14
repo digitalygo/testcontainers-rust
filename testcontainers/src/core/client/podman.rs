@@ -187,6 +187,29 @@ impl Client {
         Ok(project_image_config(&metadata)?)
     }
 
+    pub(crate) async fn project_build(
+        &self,
+        frame: Vec<u8>,
+    ) -> Result<(String, bool), ClientError> {
+        let Backend::Podman(p) = &self.backend else {
+            return Err(ClientError::UnsupportedPodman("not a Podman project"));
+        };
+        let session = p
+            .session
+            .get()
+            .ok_or_else(|| io::Error::other("missing project session"))?;
+        let id = session.build(frame).await?;
+        // Never pull a missing build, nor resolve the service through a mutable tag.
+        let metadata = p.image_metadata(&id).await?;
+        let result = project_image_config(&metadata)?;
+        if result.0 != id
+            || metadata["Labels"][super::podman_cleanup::IMAGE_SESSION] != session.label()
+        {
+            return Err(io::Error::other("private image changed").into());
+        }
+        Ok(result)
+    }
+
     // A native inspect can resolve an ID or a prefix. Never accept that as
     // proof that the exact named object exists. Volumes have no immutable ID.
     pub(crate) async fn project_external(

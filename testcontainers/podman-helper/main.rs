@@ -2,6 +2,7 @@
 //! parent acknowledgement, runtime or daemon connection is needed to enter EOF.
 #![deny(unsafe_code)]
 
+mod build;
 mod http;
 mod json;
 #[path = "../src/core/client/podman_cleanup/protocol.rs"]
@@ -108,6 +109,7 @@ fn owned(kind: Kind, item: &Value<'_>, key: &str, session: &str, network_id: Opt
 struct Ledger {
     project: bool,
     ownership_lost: bool,
+    builds: Vec<build::Intent>,
     // Ordered by dependency, then by exact lookup key and optional network ID.
     objects: BTreeSet<(Kind, String, Option<String>)>,
     uncertain: BTreeSet<(Kind, String)>,
@@ -320,8 +322,9 @@ impl Ledger {
         let containers_first = self.project
             && (self.uncertain.iter().any(|(k, _)| *k == Kind::Container)
                 || self.objects.iter().any(|(k, _, _)| *k == Kind::Container));
-        let has_dependencies =
-            self.project && self.objects.iter().any(|(k, _, _)| *k != Kind::Container);
+        let has_dependencies = self.project
+            && (!self.builds.is_empty()
+                || self.objects.iter().any(|(k, _, _)| *k != Kind::Container));
         self.objects.retain(|(kind, key, network_id)| {
             if containers_first && *kind != Kind::Container {
                 return true;
@@ -362,25 +365,38 @@ impl Ledger {
                 _ => true,
             }
         });
+        if !containers_first {
+            self.builds
+                .retain_mut(|build| Instant::now() >= end || !build.removed(socket, token, end));
+        }
     }
 
     fn cleanup(mut self, socket: &Endpoint, token: &str, end: Instant) -> io::Result<()> {
         let mut pause = Duration::from_millis(100);
         while Instant::now() < end {
             self.sweep(socket, token, end);
-            if self.objects.is_empty() && self.uncertain.is_empty() {
+            if self.objects.is_empty() && self.uncertain.is_empty() && self.builds.is_empty() {
                 break;
             }
             thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_secs(2));
         }
         if self.project
-            && (self.ownership_lost || !self.objects.is_empty() || !self.uncertain.is_empty())
+            && (self.ownership_lost
+                || !self.objects.is_empty()
+                || !self.uncertain.is_empty()
+                || !self.builds.is_empty())
         {
             return Err(io::Error::other("project cleanup incomplete"));
         }
         Ok(())
     }
+}
+
+fn random_id() -> io::Result<String> {
+    let mut random = [0; 32];
+    File::open("/dev/urandom")?.read_exact(&mut random)?;
+    Ok(random.map(|v| format!("{v:02x}")).concat())
 }
 
 fn main() -> io::Result<()> {
@@ -395,9 +411,7 @@ fn main() -> io::Result<()> {
         uid,
     };
     socket.verify()?;
-    let mut random = [0; 32];
-    File::open("/dev/urandom")?.read_exact(&mut random)?;
-    let token = random.map(|v| format!("{v:02x}")).concat();
+    let token = random_id()?;
     let mut ledger = Ledger {
         project: env::args_os().nth(3).is_some_and(|s| s == "project"),
         ..Ledger::default()
@@ -406,6 +420,15 @@ fn main() -> io::Result<()> {
     let mut output = io::stdout().lock();
     protocol::send(&mut output, 100, token.as_bytes())?;
     while let Ok((code, body)) = protocol::receive(&mut input) {
+        if code == protocol::BUILD {
+            let (code, reply) = ledger
+                .build(socket, &token, &body)
+                .unwrap_or_else(|_| (0, b"private build failed".to_vec()));
+            if protocol::send(&mut output, code, &reply).is_err() {
+                break;
+            }
+            continue;
+        }
         let kind = match code {
             1 => Kind::Container,
             2 => Kind::Network,

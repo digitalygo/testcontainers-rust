@@ -71,6 +71,12 @@ impl Recorder {
     }
 
     fn request(&self, method: &str, path: &str) -> (UnixStream, Vec<u8>) {
+        let (stream, bytes, route) = self.next(method);
+        assert_eq!(route, path);
+        (stream, bytes)
+    }
+
+    fn next(&self, method: &str) -> (UnixStream, Vec<u8>, String) {
         let until = Instant::now() + Duration::from_secs(5);
         let stream = loop {
             match self.0.accept() {
@@ -78,7 +84,7 @@ impl Recorder {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
                     thread::sleep(Duration::from_millis(5))
                 }
-                Err(e) => panic!("expected {method} {path}: {e}"),
+                Err(e) => panic!("expected {method}: {e}"),
             }
         };
         stream
@@ -87,7 +93,13 @@ impl Recorder {
         let mut reader = BufReader::new(&stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_eq!(line, format!("{method} /v5.4.2/libpod/{path} HTTP/1.1\r\n"));
+        let path = line
+            .strip_prefix(&format!("{method} /v5.4.2/libpod/"))
+            .unwrap()
+            .strip_suffix(" HTTP/1.1\r\n")
+            .unwrap()
+            .to_owned();
+        let mut tar = false;
         let mut len = 0;
         loop {
             line.clear();
@@ -95,13 +107,15 @@ impl Recorder {
             if line == "\r\n" {
                 break;
             }
+            tar |= line == "Content-Type: application/x-tar\r\n";
             if let Some(size) = line.strip_prefix("Content-Length: ") {
                 len = size.trim().parse().unwrap();
             }
         }
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes).unwrap();
-        (stream, bytes)
+        assert_eq!(tar, path.starts_with("build?"));
+        (stream, bytes, path)
     }
 }
 
@@ -115,6 +129,8 @@ fn respond(mut stream: UnixStream, code: u16, body: &str) {
 }
 
 mod allocations;
+#[cfg(feature = "docker-compose")]
+mod builds;
 
 #[cfg(feature = "docker-compose")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

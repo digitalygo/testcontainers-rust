@@ -111,7 +111,7 @@ fn unresolved_project_expires_without_touching_dependencies() {
     assert!(ledger.cleanup(&socket, "tc", Instant::now()).is_err());
 }
 
-fn serve(
+pub(super) fn serve(
     listener: UnixListener,
     end: Instant,
     replies: impl IntoIterator<Item = (String, u16, Option<String>)>,

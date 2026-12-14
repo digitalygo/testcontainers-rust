@@ -19,6 +19,12 @@ pub struct Trace {
     pub skip_creates: Mutex<usize>,
     pub paused: Mutex<bool>,
     #[cfg(feature = "docker-compose")]
+    pub build_tags: Mutex<Vec<String>>,
+    #[cfg(feature = "docker-compose")]
+    pub removed_images: Mutex<Vec<String>>,
+    #[cfg(feature = "docker-compose")]
+    pub pause_build: Mutex<bool>,
+    #[cfg(feature = "docker-compose")]
     pub fail_read: Mutex<Option<(String, usize)>>,
 }
 
@@ -156,6 +162,29 @@ impl Trace {
                 b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
         }
+        #[cfg(feature = "docker-compose")]
+        if method == "POST" && path.ends_with("/build") && target.contains("?t=localhost/tc-") {
+            let tag = target
+                .split_once("?t=")
+                .unwrap()
+                .1
+                .split('&')
+                .next()
+                .unwrap();
+            self.build_tags.lock().unwrap().push(tag.to_owned());
+        }
+        #[cfg(feature = "docker-compose")]
+        if method == "DELETE" && path.ends_with("/images/remove") {
+            let Some(id) = target
+                .strip_prefix(&format!("{path}?images="))
+                .and_then(|s| s.strip_suffix("&noprune=true&force=false"))
+                .filter(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            else {
+                self.record("rejected".into(), 403);
+                return Err(io::ErrorKind::InvalidInput.into());
+            };
+            self.removed_images.lock().unwrap().push(id.to_owned());
+        }
         let route = format!("{method} {path}");
         let mut headers = Vec::new();
         let mut length = 0;
@@ -233,6 +262,13 @@ impl Trace {
             .and_then(|s| s.parse().ok())
             .ok_or(io::ErrorKind::InvalidData)?;
         self.record(route, status);
+        #[cfg(feature = "docker-compose")]
+        if path.ends_with("/build") && status == 200 && *self.pause_build.lock().unwrap() {
+            *self.paused.lock().unwrap() = true;
+            while *self.pause_build.lock().unwrap() {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         if path.ends_with("/containers/create")
             && status == 201
             && *self.pause.lock().unwrap()

@@ -15,11 +15,13 @@ use std::{
     time::Duration,
 };
 
+#[cfg(feature = "docker-compose")]
+pub(super) use protocol::IMAGE_SESSION;
 pub(crate) use protocol::{Endpoint, Kind, COLLISION, LABEL};
 use tokio::sync::{mpsc, oneshot};
 
 type Reply = io::Result<(u16, Vec<u8>)>;
-struct Create(Kind, Vec<u8>, oneshot::Sender<Reply>);
+struct Create(u16, Vec<u8>, oneshot::Sender<Reply>);
 
 struct Queue {
     commands: mpsc::Sender<Create>,
@@ -100,7 +102,7 @@ impl Session {
                 });
                 if ready.send(token).is_ok() {
                     while let Some(Create(kind, body, result)) = queue.blocking_recv() {
-                        let reply = protocol::send(&control, kind as u16, &body)
+                        let reply = protocol::send(&control, kind, &body)
                             .and_then(|()| protocol::receive(&control));
                         let disconnected = reply.is_err();
                         let _ = result.send(reply);
@@ -148,6 +150,19 @@ impl Session {
     }
 
     pub(crate) async fn create(&self, kind: Kind, body: Vec<u8>) -> Reply {
+        self.submit(kind as u16, body).await
+    }
+
+    #[cfg(feature = "docker-compose")]
+    pub(super) async fn build(&self, frame: Vec<u8>) -> io::Result<String> {
+        let (status, id) = self.submit(protocol::BUILD, frame).await?;
+        if status != 200 || id.len() != 64 || !id.iter().all(u8::is_ascii_hexdigit) {
+            return Err(io::Error::other("unverified private image"));
+        }
+        String::from_utf8(id).map_err(io::Error::other)
+    }
+
+    async fn submit(&self, kind: u16, body: Vec<u8>) -> Reply {
         if body.len() > protocol::MAX {
             return Err(io::Error::other("Podman create request too large"));
         }
