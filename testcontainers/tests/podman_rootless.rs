@@ -634,6 +634,8 @@ fn fixture() -> anyhow::Result<()> {
                     }
                 }
                 #[cfg(feature = "docker-compose")]
+                "compose-init" => native_compose::initialization_error(&dir, &name).await?,
+                #[cfg(feature = "docker-compose")]
                 "compose" | "compose-cancel" | "compose-fail" | "compose-health"
                 | "compose-log-eof" => native_compose::run(&dir, &mode).await?,
                 "http" => http(&name, &dir).await?,

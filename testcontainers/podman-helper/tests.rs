@@ -61,6 +61,56 @@ fn lost_create_discovers_late_candidates_but_inspects_each_exact_id() {
     assert!(ledger.objects.is_empty());
 }
 
+#[test]
+fn unresolved_project_expires_without_touching_dependencies() {
+    use std::os::unix::fs::MetadataExt;
+    let path = env::temp_dir().join(format!("tc-expiry-{}.sock", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    let socket = Endpoint {
+        uid: std::fs::metadata(&path).unwrap().uid(),
+        pin: path.clone(),
+        path,
+    };
+    listener.set_nonblocking(true).unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let peer = thread::spawn(move || {
+        let list = format!(
+            "GET containers/json?all=true&filters=%7B%22label%22%3A%5B%22{LABEL}%3Dtc%22%5D%7D"
+        );
+        serve(
+            listener,
+            end,
+            [
+                ("POST containers/create".into(), 200, None),
+                (list.clone(), 200, Some("[]".into())),
+                (list, 503, Some("{}".into())),
+            ],
+        );
+    });
+    let mut ledger = Ledger {
+        project: true,
+        ..Ledger::default()
+    };
+    for kind in [Kind::Network, Kind::Volume] {
+        ledger
+            .objects
+            .insert((kind, format!("tc-{}", "0".repeat(26)), None));
+    }
+    let body = format!(r#"{{"labels":{{"{LABEL}":"tc"}}}}"#);
+    for _ in 0..2 {
+        assert!(ledger
+            .create(&socket, "tc", Kind::Container, body.as_bytes())
+            .is_err());
+    }
+    ledger.sweep(&socket, "tc", end);
+    ledger.sweep(&socket, "tc", end);
+    std::fs::remove_file(&socket.path).unwrap();
+    peer.join().unwrap();
+    assert_eq!(ledger.objects.len(), 2);
+    assert!(ledger.uncertain.contains(&(Kind::Container, String::new())));
+    assert!(ledger.cleanup(&socket, "tc", Instant::now()).is_err());
+}
+
 fn serve(
     listener: UnixListener,
     end: Instant,

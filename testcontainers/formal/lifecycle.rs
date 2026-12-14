@@ -360,7 +360,10 @@ struct Project {
     closing: bool,
     explicit: bool,
     transient: bool,
-    unconfirmed: bool,
+    unconfirmed: u8,
+    ambiguous: u8,
+    empty_scan: bool,
+    rejected: Option<Owner>,
     done: bool,
     success: bool,
 }
@@ -381,9 +384,22 @@ fn projects(state: Projects, seen: &mut HashSet<Projects>) -> usize {
         let shift = i * 4;
         let own = 15 << shift;
         let present = (state.runtime & own) >> shift;
-        assert_eq!(present & !job.ledger, 0);
+        assert_eq!(present & !(job.ledger | job.ambiguous), 0);
+        assert_eq!(job.ambiguous & job.ledger, 0);
+        if job.ambiguous != 0 {
+            assert!(job.closing && !job.submitted && !job.success);
+            assert!(matches!(job.ambiguous, 4 | 8));
+            assert_eq!(present & 3, 3, "dependency lost before reconciliation");
+        }
         assert!(!job.visible || (present == 15 && job.waits == 2 && !job.closing));
-        assert!(!job.success || (job.explicit && job.done && job.ledger == 0 && !job.unconfirmed));
+        assert!(
+            !job.success
+                || (job.explicit
+                    && job.done
+                    && job.ledger == 0
+                    && job.unconfirmed == 0
+                    && job.ambiguous == 0)
+        );
         if job.done {
             continue;
         }
@@ -392,7 +408,12 @@ fn projects(state: Projects, seen: &mut HashSet<Projects>) -> usize {
             assert!(!job.closing || next.closing && (!next.submitted || job.submitted));
             let removed = state.runtime & !runtime;
             if removed & (3 << shift) != 0 {
-                assert_eq!(job.ledger & 12, 0);
+                assert_eq!((job.ledger | job.ambiguous) & 12, 0);
+                assert_eq!(job.unconfirmed, 0);
+            }
+            if job.ambiguous != 0 && next.ambiguous == 0 {
+                assert_eq!(present & job.ambiguous, job.ambiguous);
+                assert_eq!(next.ledger, job.ledger | job.ambiguous);
             }
             let mut successor = state;
             successor.jobs[i] = next;
@@ -421,6 +442,18 @@ fn projects(state: Projects, seen: &mut HashSet<Projects>) -> usize {
         if job.submitted {
             // Accepted work can commit even after the caller cancelled.
             let key = bit(job.ledger.count_ones() as usize);
+            if key & 12 != 0 {
+                // A lost reply terminates submission, not the daemon operation.
+                step(
+                    Project {
+                        submitted: false,
+                        closing: true,
+                        ambiguous: key,
+                        ..job
+                    },
+                    state.runtime,
+                );
+            }
             step(
                 Project {
                     submitted: false,
@@ -451,23 +484,67 @@ fn projects(state: Projects, seen: &mut HashSet<Projects>) -> usize {
                 }
                 // Deadline or loss of authority: never acknowledge incomplete cleanup.
                 step(Project { done: true, ..job }, state.runtime);
-                let key = bit(7 - job.ledger.leading_zeros() as usize);
-                if job.unconfirmed {
+                if job.ambiguous != 0 {
+                    if present & job.ambiguous == 0 {
+                        if !job.empty_scan {
+                            step(
+                                Project {
+                                    empty_scan: true,
+                                    ..job
+                                },
+                                state.runtime,
+                            );
+                        }
+                        step(job, state.runtime | (job.ambiguous << shift));
+                    }
+                    // A scan can report a stale prior service (even after its 404),
+                    // a foreign ID, or the exact late commit. Only the latter
+                    // supplies both a new identity and matching inspect labels.
+                    for (id, owner) in [(0, Owner::Foreign), (4, Owner::Mine), (8, Owner::Mine)] {
+                        if id > job.ambiguous || (id == job.ambiguous && present & id == 0) {
+                            continue;
+                        }
+                        if owner == Owner::Mine && id == job.ambiguous {
+                            step(
+                                Project {
+                                    ambiguous: 0,
+                                    ledger: job.ledger | id,
+                                    ..job
+                                },
+                                state.runtime,
+                            );
+                        } else if job.rejected.is_none() {
+                            step(
+                                Project {
+                                    rejected: Some(owner),
+                                    ..job
+                                },
+                                state.runtime,
+                            );
+                        }
+                    }
+                    if job.ledger & 12 == 0 {
+                        continue;
+                    }
+                }
+                if job.unconfirmed != 0 {
+                    let key = job.unconfirmed;
                     assert_eq!(present & key, 0);
                     step(
                         Project {
                             ledger: job.ledger ^ key,
-                            unconfirmed: false,
+                            unconfirmed: 0,
                             ..job
                         },
                         state.runtime,
                     );
                 } else {
+                    let key = bit(7 - job.ledger.leading_zeros() as usize);
                     // A non-forcing busy dependency is represented by the transient edge.
                     assert_ne!(present & key, 0);
                     step(
                         Project {
-                            unconfirmed: true,
+                            unconfirmed: key,
                             ..job
                         },
                         state.runtime & !(key << shift),
@@ -512,6 +589,16 @@ fn main() {
     assert!(joint
         .iter()
         .any(|s| s.jobs[0].closing && s.jobs[0].submitted && s.jobs[1].visible));
+    for rejected in [Owner::Foreign, Owner::Mine] {
+        assert!(joint.iter().any(|s| {
+            let job = s.jobs[0];
+            job.success && job.empty_scan && job.rejected == Some(rejected)
+        }));
+    }
+    assert!(joint.iter().any(|s| {
+        let job = s.jobs[0];
+        job.done && job.explicit && job.ambiguous == 8 && job.empty_scan && job.ledger == 3
+    }));
     println!("projects: {} states, {project_edges} edges", joint.len());
     let mut allocations = HashSet::new();
     let mut allocation_edges = 0;

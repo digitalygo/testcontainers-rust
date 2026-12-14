@@ -84,6 +84,80 @@ async fn project(dir: &Path, file: &str) -> anyhow::Result<DockerCompose> {
         .with_wait_for_service("web", WaitFor::message_on_stderr("start worker processes")))
 }
 
+pub(super) async fn initialization_error(dir: &Path, category: &str) -> anyhow::Result<()> {
+    let mut stack = project(dir, FILE).await?;
+    let err = stack.up().await.unwrap_err();
+    assert!(err.to_string().contains(category), "{err}");
+    let diagnostic = format!("{err:?} {err}");
+    for private in ["not-for-diagnostics", "unix://", "tcp://", "password"] {
+        assert!(!diagnostic.contains(private));
+    }
+    assert!(stack.services().is_empty());
+    stack.down().await?;
+    Ok(())
+}
+
+#[test]
+fn sanitized_initialization_errors() {
+    use std::os::unix::net::UnixListener;
+
+    use podman_support::Trace;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("not-for-diagnostics");
+    let endpoint = format!("unix://{}", path.display());
+    let docker = dir.path().join("docker.sock");
+    let probe = Trace::listen(&docker, Some("{}".into()));
+    let run = |host: &str, category: &str| {
+        let mut child = command("compose-init");
+        child
+            .env("TC_NATIVE_DIR", dir.path())
+            .env("TC_NATIVE_NAME", category)
+            .env("CONTAINER_HOST", host)
+            .env("DOCKER_HOST", format!("unix://{}", docker.display()));
+        match category {
+            "cleanup helper" => {
+                child.env("TMPDIR", &path);
+            }
+            "requires remove mode" => {
+                child.env("TESTCONTAINERS_COMMAND", "not-for-diagnostics");
+            }
+            _ => {}
+        }
+        assert!(child.status().unwrap().success(), "{category}");
+    };
+    run(&endpoint, "requires remove mode");
+    run(
+        "tcp://name:password@not-for-diagnostics",
+        "invalid CONTAINER_HOST",
+    );
+    run(&endpoint, "missing or unsafe");
+    fs::write(&path, "").unwrap();
+    run(&endpoint, "missing or unsafe");
+    fs::remove_file(&path).unwrap();
+    drop(UnixListener::bind(&path).unwrap());
+    run(&endpoint, "rootless Podman peer");
+    let info = json!({"version":{"Version":"5.4.2","APIVersion":"5.4.2"},"host":{"security":{"rootless":true}},"message":"password"});
+    let mut rooted = info.clone();
+    rooted["host"]["security"]["rootless"] = json!(false);
+    let mut old = info.clone();
+    old["version"]["APIVersion"] = json!("4.9.0");
+    for (reply, category) in [
+        (rooted.to_string(), "must be rootless"),
+        (old.to_string(), "expected Libpod 5.4.2"),
+        ("password".into(), "invalid Podman server response"),
+        (info.to_string(), "cleanup helper"),
+    ] {
+        fs::remove_file(&path).unwrap();
+        let trace = Trace::listen(&path, Some(reply));
+        run(&endpoint, category);
+        trace.check();
+        assert_eq!(trace.count("/info"), 1);
+        assert_eq!(trace.count(""), 1);
+    }
+    assert_eq!(probe.count(""), 0);
+}
+
 pub(super) async fn run(dir: &Path, mode: &str) -> anyhow::Result<()> {
     if mode == "compose-health" {
         let mut stack = DockerCompose::with_auto_client(vec![dir.join("health.yml")]).await?;

@@ -66,14 +66,12 @@ fn socket_path(host: Option<&str>, runtime: Option<&str>) -> io::Result<PathBuf>
     Ok(base.join("podman/podman.sock"))
 }
 
-fn validate_info(info: &Value) -> io::Result<()> {
+fn validate_info(info: &Value) -> Result<(), &'static str> {
     if info["version"]["APIVersion"] != "5.4.2" || info["version"]["Version"] != "5.4.2" {
-        return Err(io::Error::other(
-            "not a supported Podman server: expected Libpod 5.4.2",
-        ));
+        return Err("not a supported Podman server: expected Libpod 5.4.2");
     }
     if info["host"]["security"]["rootless"] != true {
-        return Err(io::Error::other("Podman must be rootless"));
+        return Err("Podman must be rootless");
     }
     Ok(())
 }
@@ -110,7 +108,9 @@ pub(super) async fn client() -> Result<Arc<Client>, ClientError> {
             return Ok(client);
         }
     }
-    let client = connect(path, config, false).await?;
+    let client = connect(path, config, false)
+        .await
+        .map_err(|(_, cause)| cause)?;
     *cache = Arc::downgrade(&client);
     Ok(client)
 }
@@ -119,12 +119,25 @@ async fn connect(
     path: PathBuf,
     config: env::Config,
     project: bool,
-) -> Result<Arc<Client>, ClientError> {
-    let api = Transport::new(path)?;
-    validate_info(&api.get("/info").await?)?;
+) -> Result<Arc<Client>, (&'static str, io::Error)> {
+    // Compose exposes only the static stage, never socket paths or daemon text.
+    let api = Transport::new(path).map_err(|e| ("missing or unsafe rootless Podman socket", e))?;
+    let bytes = api
+        .send(Method::GET, "/info", Bytes::new())
+        .await
+        .map_err(|e| ("cannot verify rootless Podman peer or read server info", e))?;
+    let info = serde_json::from_slice(&bytes).map_err(|e| {
+        (
+            "invalid Podman server response",
+            io::Error::other(format!("invalid Libpod response: {e}")),
+        )
+    })?;
+    validate_info(&info).map_err(|stage| (stage, io::Error::other(stage)))?;
     let session = if project {
         OnceCell::new_with(Some(
-            Session::launch_session(&api.socket, &api.pin, true).await?,
+            Session::launch_session(&api.socket, &api.pin, true)
+                .await
+                .map_err(|e| ("cannot start Podman cleanup helper", e))?,
         ))
     } else {
         OnceCell::new()
@@ -147,15 +160,18 @@ impl Client {
         matches!(&self.backend, Backend::Podman(p) if p.project)
     }
 
-    pub(crate) async fn podman_project() -> Result<Arc<Self>, ClientError> {
-        super::require_managed_podman(false)?;
-        let config = env::Config::podman()?;
+    pub(crate) async fn podman_project() -> Result<Arc<Self>, &'static str> {
+        let invalid = "invalid native Podman configuration: Compose requires remove mode";
+        super::require_managed_podman(false).map_err(|_| invalid)?;
+        let config = env::Config::podman().map_err(|_| invalid)?;
         if config.command() != env::Command::Remove {
-            return Err(ClientError::UnsupportedPodman(
-                "Compose requires remove mode",
-            ));
+            return Err(invalid);
         }
-        connect(endpoint()?, config, true).await
+        let path = endpoint()
+            .map_err(|_| "invalid CONTAINER_HOST or XDG_RUNTIME_DIR for native Podman")?;
+        connect(path, config, true)
+            .await
+            .map_err(|(stage, _)| stage)
     }
 
     // Pin the inspected image before allocating attachments. Libpod can create

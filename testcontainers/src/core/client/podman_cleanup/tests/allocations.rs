@@ -68,6 +68,90 @@ impl Post {
     }
 }
 
+#[cfg(feature = "docker-compose")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_lost_reply_blocks_dependencies_until_late_container_readback() {
+    let (api, session) = Recorder::open(true).await;
+    let session = Arc::new(session);
+    let mut dependencies = Vec::new();
+    for kind in [Kind::Network, Kind::Volume] {
+        let client = session.clone();
+        let task = tokio::spawn(async move { client.allocate_named(kind).await });
+        let post = Post::next(&api, kind);
+        let body = post.item.to_string();
+        respond(post.stream, post.success, &body);
+        respond(
+            api.expect("GET", &format!("{}/json", post.route)),
+            200,
+            &body,
+        );
+        task.await.unwrap().unwrap();
+        dependencies.push((post.route, body));
+    }
+    let prior = "a".repeat(64);
+    let foreign = "b".repeat(64);
+    let late = "c".repeat(64);
+    let token = session.label();
+    let spec = json!({"labels":{(LABEL):token}}).to_string();
+    for known in [true, false] {
+        let client = session.clone();
+        let body = spec.clone().into_bytes();
+        let task = tokio::spawn(async move { client.create(Kind::Container, body).await });
+        let post = api.expect("POST", "containers/create");
+        if known {
+            respond(post, 201, &json!({"Id":prior}).to_string());
+        } else {
+            drop(post);
+        }
+        assert_eq!(task.await.unwrap().is_ok(), known);
+    }
+    let closing = session.begin_close().unwrap();
+    let list = format!(
+        "containers/json?all=true&filters=%7B%22label%22%3A%5B%22{LABEL}%3D{token}%22%5D%7D"
+    );
+    let scan = |items: Value| respond(api.expect("GET", &list), 200, &items.to_string());
+    let inspect = |id: &str| api.expect("GET", &format!("containers/{id}/json"));
+    let owned = |id: &str| json!({"Id":id,"Config":{"Labels":{(LABEL):token}}}).to_string();
+    let delete = |id: &str| {
+        respond(
+            api.expect("DELETE", &format!("containers/{id}?force=true&timeout=1")),
+            204,
+            "",
+        )
+    };
+    scan(json!([]));
+    respond(inspect(&prior), 200, &owned(&prior));
+    delete(&prior);
+    scan(json!([{"Id":prior}]));
+    respond(inspect(&prior), 404, "{}");
+    scan(json!([]));
+    let mismatch = "d".repeat(64);
+    scan(json!([{"Id":prior},{"Id":mismatch},{"Id":foreign,"Labels":{(LABEL):token}}]));
+    respond(inspect(&mismatch), 200, &owned(&prior));
+    respond(
+        inspect(&foreign),
+        200,
+        &json!({"Id":foreign,"Config":{"Labels":{(LABEL):"other"}}}).to_string(),
+    );
+    scan(json!([{"Id":late}]));
+    respond(inspect(&late), 200, &owned(&late));
+    respond(inspect(&late), 200, &owned(&late));
+    delete(&late);
+    respond(inspect(&late), 404, "{}");
+    for (route, body) in &dependencies {
+        respond(api.expect("GET", &format!("{route}/json")), 200, body);
+        respond(api.expect("DELETE", route), 204, "");
+    }
+    for (route, _) in dependencies {
+        respond(api.expect("GET", &format!("{route}/json")), 404, "{}");
+    }
+    tokio::time::timeout(Duration::from_secs(3), closing)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fresh_ulid_only_after_exact_foreign_collision() {
     for kind in [Kind::Volume, Kind::Network] {

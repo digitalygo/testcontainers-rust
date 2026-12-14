@@ -110,11 +110,7 @@ pub(super) async fn up(stack: &mut DockerCompose, path: &Path) -> Result<Project
         }
         // Keep all ownership local until the last wait succeeds. Dropping this
         // future closes the private queue; the sequencer settles accepted creates.
-        let client = Client::podman_project().await.map_err(|_| {
-            failure(
-                "native Compose requires a verified rootless Podman 5.4.2 socket and remove mode",
-            )
-        })?;
+        let client = Client::podman_project().await.map_err(failure)?;
         let mut startup = Startup {
             client: Some(&client),
             receipt: &mut stack.native_cleanup,

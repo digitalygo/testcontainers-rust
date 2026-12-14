@@ -111,6 +111,9 @@ struct Ledger {
     // Ordered by dependency, then by exact lookup key and optional network ID.
     objects: BTreeSet<(Kind, String, Option<String>)>,
     uncertain: BTreeSet<(Kind, String)>,
+    // Keep prior service IDs even after a confirming 404: a stale list entry
+    // must not stand in for the one project create whose reply was lost.
+    project_ids: BTreeSet<String>,
 }
 
 impl Ledger {
@@ -137,10 +140,12 @@ impl Ledger {
         // Reserve before submission. A timeout, malformed success or lost reply
         // leaves this discovery obligation intact, including after parent death.
         let pending = (kind, name.to_owned());
+        // Native Compose submits sequentially and stops on the first failure.
+        // Enforce at most one ambiguous container POST per private project.
+        if (self.project || kind != Kind::Container) && self.uncertain.contains(&pending) {
+            return Err(io::Error::other("unresolved Podman allocation"));
+        }
         if kind != Kind::Container {
-            if self.uncertain.contains(&pending) {
-                return Err(io::Error::other("unresolved Podman allocation"));
-            }
             // Another handle already reserved this exact name successfully.
             // Redraw without submitting a second POST or sharing its resource.
             if self.objects.iter().any(|(k, n, _)| *k == kind && n == name) {
@@ -214,6 +219,9 @@ impl Ledger {
                 self.uncertain.remove(&pending);
                 return Ok((code, bytes));
             }
+            if self.project {
+                self.project_ids.insert(key.to_owned());
+            }
             self.objects.insert((kind, key.to_owned(), id));
         }
         if fresh && code < 500 {
@@ -222,35 +230,82 @@ impl Ledger {
         Ok((code, bytes))
     }
 
-    fn discover(&mut self, socket: &Endpoint, token: &str, end: Instant) {
-        self.uncertain.retain(|(kind, name)| {
-            if Instant::now() >= end { return true; }
-            if *kind == Kind::Container {
-                let route = format!("containers/json?all=true&filters=%7B%22label%22%3A%5B%22{LABEL}%3D{token}%22%5D%7D");
-                if let Ok((200, bytes)) = request(socket, "GET", &route, &[]) {
-                    if let Some(Value::Array(items)) = json::parse(&bytes) {
-                        for item in items {
-                            if let Some(key) = kind.key(&item) {
-                                self.objects.insert((*kind, key.to_owned(), None));
-                            }
-                        }
-                    }
+    fn discover_containers(&mut self, socket: &Endpoint, token: &str, end: Instant) {
+        let pending = (Kind::Container, String::new());
+        if !self.uncertain.contains(&pending) || Instant::now() >= end {
+            return;
+        }
+        let route = format!(
+            "containers/json?all=true&filters=%7B%22label%22%3A%5B%22{LABEL}%3D{token}%22%5D%7D"
+        );
+        let Ok((200, bytes)) = request(socket, "GET", &route, &[]) else {
+            return;
+        };
+        let Some(Value::Array(items)) = json::parse(&bytes) else {
+            return;
+        };
+        for item in items {
+            let Some(key) = Kind::Container.key(&item) else {
+                continue;
+            };
+            if self.project {
+                if self.project_ids.contains(key) {
+                    continue;
                 }
+                if Instant::now() >= end {
+                    return;
+                }
+                let route = format!("containers/{key}/json");
+                let Ok((200, body)) = request(socket, "GET", &route, &[]) else {
+                    continue;
+                };
+                if !json::parse(&body).is_some_and(|v| owned(Kind::Container, &v, key, token, None))
+                {
+                    continue;
+                }
+            }
+            self.objects.insert((Kind::Container, key.to_owned(), None));
+            if self.project {
+                // Transfer the obligation to this exact ID. Sweep still checks
+                // fresh authority before DELETE and needs a later GET 404.
+                self.uncertain.remove(&pending);
+                return;
+            }
+        }
+    }
+
+    fn discover(&mut self, socket: &Endpoint, token: &str, end: Instant) {
+        self.discover_containers(socket, token, end);
+        self.uncertain.retain(|(kind, name)| {
+            if Instant::now() >= end {
+                return true;
+            }
+            if *kind == Kind::Container {
                 return true;
             }
             // An interrupted readback already has a pinned sweep obligation.
             // Never rediscover it by name with a different immutable ID.
-            if self.objects.iter().any(|(k, n, _)| k == kind && n == name) { return false; }
+            if self.objects.iter().any(|(k, n, _)| k == kind && n == name) {
+                return false;
+            }
             // No list or prefix matching for named resources. Even a 404 can
             // race a late commit after a lost POST, so keep polling until expiry.
             let route = format!("{}/{name}/json", kind.collection());
-            let Ok((200, bytes)) = request(socket, "GET", &route, &[]) else { return true };
-            let Some(item) = json::parse(&bytes) else { return true };
+            let Ok((200, bytes)) = request(socket, "GET", &route, &[]) else {
+                return true;
+            };
+            let Some(item) = json::parse(&bytes) else {
+                return true;
+            };
             match ownership(*kind, &item, name, token, None) {
                 Ownership::Unknown => return true,
                 Ownership::Foreign => return false,
                 Ownership::Mine => {
-                    let id = if *kind == Kind::Network { item.text("id").map(str::to_owned) } else { None };
+                    let id = if *kind == Kind::Network {
+                        item.text("id").map(str::to_owned)
+                    } else {
+                        None
+                    };
                     self.objects.insert((*kind, name.clone(), id));
                 }
             }
@@ -262,8 +317,11 @@ impl Ledger {
         self.discover(socket, token, end);
         // Project shutdown needs a definitive 404 for every container before
         // attempting any dependency. DELETE success alone is not readback.
-        let containers_first =
-            self.project && self.objects.iter().any(|(k, _, _)| *k == Kind::Container);
+        let containers_first = self.project
+            && (self.uncertain.iter().any(|(k, _)| *k == Kind::Container)
+                || self.objects.iter().any(|(k, _, _)| *k == Kind::Container));
+        let has_dependencies =
+            self.project && self.objects.iter().any(|(k, _, _)| *k != Kind::Container);
         self.objects.retain(|(kind, key, network_id)| {
             if containers_first && *kind != Kind::Container {
                 return true;
@@ -284,7 +342,7 @@ impl Ledger {
                 Ownership::Unknown => return true,
                 Ownership::Foreign => {
                     self.ownership_lost = true;
-                    return false;
+                    return has_dependencies && *kind == Kind::Container;
                 }
                 Ownership::Mine => (),
             }
@@ -306,8 +364,7 @@ impl Ledger {
         });
     }
 
-    fn cleanup(mut self, socket: &Endpoint, token: &str) -> io::Result<()> {
-        let end = Instant::now() + Duration::from_secs(60);
+    fn cleanup(mut self, socket: &Endpoint, token: &str, end: Instant) -> io::Result<()> {
         let mut pause = Duration::from_millis(100);
         while Instant::now() < end {
             self.sweep(socket, token, end);
@@ -362,5 +419,5 @@ fn main() -> io::Result<()> {
             break;
         }
     }
-    ledger.cleanup(socket, &token)
+    ledger.cleanup(socket, &token, Instant::now() + Duration::from_secs(60))
 }
