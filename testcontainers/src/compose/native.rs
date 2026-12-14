@@ -146,10 +146,12 @@ pub(super) async fn up(stack: &mut DockerCompose, path: &Path) -> Result<Project
             services.insert(name, raw);
         }
         for (name, wait) in &stack.wait_strategies {
-            wait.clone()
-                .wait_until_ready(&client, &services[name])
-                .await
-                .map_err(|_| failure("native Compose service wait failed"))?;
+            let service = &services[name];
+            match wait {
+                WaitFor::Log(strategy) => strategy.wait_for_native_compose(&client, service).await,
+                _ => wait.clone().wait_until_ready(&client, service).await,
+            }
+            .map_err(|_| failure("native Compose service wait failed"))?;
         }
         if stack.wait {
             loop {

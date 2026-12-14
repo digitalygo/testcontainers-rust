@@ -50,6 +50,29 @@ impl LogWaitStrategy {
         self.times = times;
         self
     }
+
+    fn stream(&self, client: &Client, container: &RawContainer) -> WaitingStreamWrapper {
+        WaitingStreamWrapper::new(match self.source {
+            LogSource::StdOut => client.stdout_logs(container.id(), true),
+            LogSource::StdErr => client.stderr_logs(container.id(), true),
+            LogSource::BothStd => client.both_std_logs(container.id(), true),
+        })
+    }
+
+    #[cfg(all(target_os = "linux", feature = "docker-compose"))]
+    pub(crate) async fn wait_for_native_compose(
+        &self,
+        client: &Client,
+        container: &RawContainer,
+    ) -> crate::core::error::Result<()> {
+        // Native Compose reports only the failed stage. Never retain service output.
+        self.stream(client, container)
+            .without_diagnostics()
+            .wait_for_message(&self.message, self.times)
+            .await
+            .map_err(WaitContainerError::from)?;
+        Ok(())
+    }
 }
 
 impl WaitStrategy for LogWaitStrategy {
@@ -58,13 +81,7 @@ impl WaitStrategy for LogWaitStrategy {
         client: &Client,
         container: &RawContainer,
     ) -> crate::core::error::Result<()> {
-        let log_stream = match self.source {
-            LogSource::StdOut => client.stdout_logs(container.id(), true),
-            LogSource::StdErr => client.stderr_logs(container.id(), true),
-            LogSource::BothStd => client.both_std_logs(container.id(), true),
-        };
-
-        WaitingStreamWrapper::new(log_stream)
+        self.stream(client, container)
             .wait_for_message(self.message, self.times)
             .await
             .map_err(WaitContainerError::from)?;

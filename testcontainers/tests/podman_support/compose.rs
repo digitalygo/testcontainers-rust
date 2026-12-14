@@ -93,20 +93,28 @@ pub(super) async fn run(dir: &Path, mode: &str) -> anyhow::Result<()> {
         stack.down().await?;
         return Ok(());
     }
-    let mut a = project(dir, FILE).await?;
+    let mut a = if mode == "compose-log-eof" {
+        let file = FILE.replace(r#"ports: ["80"]"#, r#"command: ["echo", "fixture-output"]"#);
+        project(dir, &file)
+            .await?
+            .with_wait_for_service("web", WaitFor::message_on_stdout("missing-marker"))
+    } else {
+        project(dir, FILE).await?
+    };
     if mode == "compose-cancel" {
         tokio::select! {
             result = a.up() => anyhow::bail!("expected cancellation, got {result:?}"),
             _ = async { while !dir.join("cancel").exists() { tokio::time::sleep(Duration::from_millis(20)).await; } } => ()
         }
-    } else if mode == "compose-fail" {
-        a = a.with_wait_for_service("peer", WaitFor::healthcheck());
-        assert!(a
-            .up()
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("service wait failed"));
+    } else if matches!(mode, "compose-fail" | "compose-log-eof") {
+        if mode == "compose-fail" {
+            a = a.with_wait_for_service("peer", WaitFor::healthcheck());
+        }
+        let err = a.up().await.unwrap_err();
+        assert!(err.to_string().contains("service wait failed"));
+        let diagnostics = format!("{err:?} {err}");
+        assert!(!diagnostics.contains("missing-marker"));
+        assert!(!diagnostics.contains("fixture-output"));
     }
     if mode != "compose" {
         assert!(a.services().is_empty());
@@ -336,7 +344,7 @@ fn waits_for_image_health() {
 #[test]
 #[ignore = "native Podman acceptance"]
 fn failed_and_cancelled_projects() {
-    for mode in ["compose-cancel", "compose-fail"] {
+    for mode in ["compose-cancel", "compose-fail", "compose-log-eof"] {
         let host = Host::new();
         let (trace, socket) = host.proxy(None);
         let cancel = mode == "compose-cancel";
@@ -354,6 +362,9 @@ fn failed_and_cancelled_projects() {
             host.dir.path().join("settle").exists()
         });
         *trace.pause.lock().unwrap() = false;
+        if mode == "compose-log-eof" {
+            assert_eq!(trace.count("/logs"), 1);
+        }
         assert_eq!(trace.named_paths().len(), 2);
         host.await_named_cleanup(&trace);
         let ids = trace.started_or_deleted_containers();
