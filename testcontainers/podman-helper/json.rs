@@ -6,6 +6,7 @@ pub enum Value<'a> {
     Object(BTreeMap<&'a str, Self>),
     Array(Vec<Self>),
     String(&'a str),
+    Null,
     Other,
 }
 
@@ -120,7 +121,10 @@ impl<'a> Parser<'a> {
         } else if self.0.starts_with('"') {
             self.string().map(Value::String)
         } else {
-            if !(self.take("true") || self.take("false") || self.take("null")) {
+            if self.take("null") {
+                return Some(Value::Null);
+            }
+            if !(self.take("true") || self.take("false")) {
                 self.take("-");
                 if !self.take("0") {
                     self.digits()?;

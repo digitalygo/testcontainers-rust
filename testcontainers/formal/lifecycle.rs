@@ -27,7 +27,7 @@ struct State {
     eof: bool,
     cancelled: bool,
     next: usize,
-    objects: [Owner; 3], // container, network, volume; allocate in reverse order
+    objects: [Owner; 3], // container, network, volume; cleanup in index order
     ledger: u8,
     uncertain: u8,
     late: u8,
@@ -47,7 +47,11 @@ impl State {
         let mut out = Vec::new();
         let mut push = |phase| out.push(Self { phase, ..self });
         let i = self.cursor;
-        let k = self.next.saturating_sub(1);
+        let k = match self.next {
+            3 => 1,
+            2 => 2,
+            _ => 0,
+        }; // network, volume, container
         let mut advance = Self {
             phase: Inspect,
             cursor: i + 1,
@@ -70,7 +74,7 @@ impl State {
                     }
                     let mut post = Self {
                         phase: Registered,
-                        next: k,
+                        next: self.next - 1,
                         ..self
                     };
                     post.objects[k] = owner;
@@ -219,7 +223,160 @@ fn visit(state: State, seen: &mut HashSet<State>, active: &mut HashSet<State>) -
     count
 }
 
+// A second projection explores two independent helpers competing for a
+// single kind. Both draw the same three successive symbolic ULIDs, forcing
+// collisions even though the production entropy makes them unlikely.
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
+enum Step {
+    Fresh,
+    Reserved,
+    Committed,
+    Conflict,
+    Attached,
+    Unresolved,
+    Sweep,
+    Done,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
+struct Allocation {
+    phase: [Step; 2],
+    name: [usize; 2],
+    cancelled: [bool; 2],
+    // None = absent; 0 and 1 are distinct helper session labels, 2 is external.
+    runtime: [Option<usize>; 3],
+    retry: [bool; 2],
+}
+
+fn allocate(s: Allocation, seen: &mut HashSet<Allocation>, edges: &mut usize) {
+    use Step::*;
+    if !seen.insert(s) {
+        return;
+    }
+    let mut progress = false;
+    for job in 0..2 {
+        let i = s.name[job];
+        let peer = 1 - job;
+        let mut successors = Vec::new();
+        let mut go = |step| {
+            let mut n = s;
+            n.phase[job] = step;
+            successors.push(n);
+        };
+        match s.phase[job] {
+            Fresh => go(Reserved),
+            Reserved => {
+                go(Unresolved); // POST lost before commit or ambiguous error
+                if s.runtime[i].is_none() {
+                    let mut n = s;
+                    n.runtime[i] = Some(job);
+                    n.phase[job] = Committed;
+                    successors.push(n);
+                } else {
+                    go(Conflict);
+                }
+            }
+            Conflict => {
+                go(Unresolved); // inspect failed, mismatched key or unrelated status
+                if s.runtime[i].is_some_and(|owner| owner != job) {
+                    let mut n = s;
+                    if !s.cancelled[job] && i + 1 < s.runtime.len() {
+                        n.name[job] += 1;
+                        n.phase[job] = Reserved;
+                    } else {
+                        n.phase[job] = Done;
+                    }
+                    successors.push(n);
+                }
+            }
+            Committed => {
+                go(Unresolved); // lost reply, failed readback or identity mismatch
+                if !s.cancelled[job] && s.runtime[i] == Some(job) {
+                    go(Attached);
+                }
+            }
+            Attached | Unresolved => go(Sweep), // EOF
+            Sweep => {
+                if !s.retry[job] {
+                    let mut n = s;
+                    n.retry[job] = true; // transient GET or DELETE
+                    successors.push(n);
+                }
+                let mut n = s;
+                if s.runtime[i] == Some(job) {
+                    n.runtime[i] = None;
+                }
+                n.phase[job] = Done;
+                successors.push(n);
+            }
+            Done => continue,
+        }
+        if matches!(s.phase[job], Reserved | Conflict | Committed) && !s.cancelled[job] {
+            let mut n = s;
+            n.cancelled[job] = true;
+            successors.push(n);
+        }
+        for n in successors {
+            progress = true;
+            *edges += 1;
+            if s.name[job] != n.name[job] {
+                assert_eq!(s.phase[job], Conflict);
+                assert!(s.runtime[i].is_some_and(|owner| owner != job));
+                assert!(!s.cancelled[job] && n.name[job] == i + 1);
+            }
+            if n.phase[job] == Attached {
+                assert!(!n.cancelled[job] && n.runtime[i] == Some(job));
+                assert!(n.phase[peer] != Attached || n.name[peer] != i);
+            }
+            for k in 0..3 {
+                if s.runtime[k] != n.runtime[k] {
+                    assert_eq!(i, k);
+                    if n.runtime[k].is_none() {
+                        assert_eq!(s.phase[job], Sweep);
+                        assert_eq!(s.runtime[k], Some(job));
+                    } else {
+                        assert_eq!(s.phase[job], Reserved);
+                        assert!(s.runtime[k].is_none());
+                    }
+                }
+            }
+            if n.phase[job] == Done {
+                assert!(!n.runtime.contains(&Some(job)));
+            }
+            allocate(n, seen, edges);
+        }
+    }
+    assert_eq!(!progress, s.phase == [Done; 2]);
+}
+
 fn main() {
+    let mut allocations = HashSet::new();
+    let mut allocation_edges = 0;
+    for mask in 0..8 {
+        allocate(
+            Allocation {
+                phase: [Step::Fresh; 2],
+                name: [0; 2],
+                cancelled: [false; 2],
+                retry: [false; 2],
+                runtime: std::array::from_fn(|i| (mask & bit(i) != 0).then_some(2)),
+            },
+            &mut allocations,
+            &mut allocation_edges,
+        );
+    }
+    let terminals = allocations
+        .iter()
+        .filter(|s| s.phase == [Step::Done; 2])
+        .count();
+    assert!(allocations.iter().any(|s| s.phase == [Step::Attached; 2]));
+    assert!(allocations
+        .iter()
+        .any(|s| s.phase == [Step::Done; 2] && s.name == [2; 2]));
+    println!(
+        "allocation: {} states, {allocation_edges} edges, {terminals} terminal states",
+        allocations.len()
+    );
     let initial = State {
         phase: Phase::Boot,
         eof: false,

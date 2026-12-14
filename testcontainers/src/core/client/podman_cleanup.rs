@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-pub(crate) use protocol::{Endpoint, Kind, LABEL};
+pub(crate) use protocol::{Endpoint, Kind, COLLISION, LABEL};
 use tokio::sync::{mpsc, oneshot};
 
 type Reply = io::Result<(u16, Vec<u8>)>;

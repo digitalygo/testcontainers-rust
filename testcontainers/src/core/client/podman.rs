@@ -24,6 +24,7 @@ use super::{
 };
 use crate::core::{ContainerRequest, Image, NetworkAttachment};
 
+mod allocation;
 mod images;
 mod spec;
 mod streams;
@@ -177,11 +178,9 @@ impl Client {
         if req.device_requests().is_some() {
             return unsupported("device requests");
         }
-        if req
-            .networks()
-            .iter()
-            .any(|n| !name_ok(n.name()) || matches!(n.name(), "host" | "none"))
-        {
+        if req.networks().iter().any(|n| {
+            n.managed.is_none() && (!name_ok(n.name()) || matches!(n.name(), "host" | "none"))
+        }) {
             return unsupported("network mode or name");
         }
         for mount in req.mounts() {
@@ -190,7 +189,9 @@ impl Client {
                 return unsupported("relative mount target");
             }
             match mount.mount_type() {
-                MountType::Volume if !mount.source().is_some_and(name_ok) => {
+                MountType::Volume
+                    if mount.managed.is_none() && !mount.source().is_some_and(name_ok) =>
+                {
                     return unsupported("invalid volume name")
                 }
                 MountType::Bind if !mount.source().is_some_and(|s| Path::new(s).is_absolute()) => {
@@ -218,21 +219,6 @@ impl Client {
             labels.insert(DESCRIPTOR.into(), req.descriptor());
         }
         labels
-    }
-
-    pub(crate) async fn prepare_podman_networks(
-        &self,
-        networks: &[NetworkAttachment],
-        managed: bool,
-    ) -> Result<(), ClientError> {
-        if let Backend::Podman(p) = &self.backend {
-            for network in networks {
-                if !matches!(network.name(), "bridge" | "default") {
-                    p.ensure(Kind::Network, network.name(), managed).await?;
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -269,7 +255,7 @@ impl Podman {
         Ok(serde_json::from_slice(&body)?)
     }
 
-    async fn ensure(&self, kind: Kind, name: &str, managed: bool) -> io::Result<()> {
+    async fn ensure(&self, kind: Kind, name: &str) -> io::Result<()> {
         let _lock = self.allocation.lock().await;
         let (collection, body) = match kind {
             Kind::Network => (
@@ -284,7 +270,8 @@ impl Podman {
             .exists(&format!("/{collection}/{name}/exists"))
             .await?
         {
-            self.allocate(kind, body, managed).await?;
+            // Even if missing, an explicit name remains caller-owned.
+            self.allocate(kind, body, false).await?;
         }
         Ok(())
     }
@@ -294,6 +281,7 @@ impl Podman {
         options: CreateContainerOptions,
         mut config: ContainerCreateBody,
         managed: bool,
+        explicit_volumes: &[String],
     ) -> Result<String, ClientError> {
         if managed {
             self.session
@@ -317,15 +305,9 @@ impl Podman {
             spec::include_image_ports(&mut config, &metadata)?;
         }
         let spec = spec::generate(options, config)?;
-        if let Some(volumes) = spec["volumes"].as_array() {
-            for volume in volumes {
-                self.ensure(
-                    Kind::Volume,
-                    volume["Name"].as_str().unwrap_or_default(),
-                    managed,
-                )
-                .await?;
-            }
+        // Caller-owned volumes persist, so defer creation until image and spec checks pass.
+        for name in explicit_volumes {
+            self.ensure(Kind::Volume, name).await?;
         }
         let response = self.allocate(Kind::Container, spec, managed).await?;
         Ok(id(&response)?.to_owned())

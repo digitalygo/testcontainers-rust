@@ -61,6 +61,10 @@ impl Recorder {
     }
 
     fn expect(&self, method: &str, path: &str) -> UnixStream {
+        self.request(method, path).0
+    }
+
+    fn request(&self, method: &str, path: &str) -> (UnixStream, Vec<u8>) {
         let until = Instant::now() + Duration::from_secs(5);
         let stream = loop {
             match self.0.accept() {
@@ -89,8 +93,9 @@ impl Recorder {
                 len = size.trim().parse().unwrap();
             }
         }
-        reader.read_exact(&mut vec![0; len]).unwrap();
-        stream
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes).unwrap();
+        (stream, bytes)
     }
 }
 
@@ -102,6 +107,8 @@ fn respond(mut stream: UnixStream, code: u16, body: &str) {
     )
     .unwrap();
 }
+
+mod allocations;
 
 #[tokio::test]
 async fn replaced_socket_never_receives_managed_create() {
@@ -159,8 +166,11 @@ async fn ownership_is_checked_before_non_forcing_delete() {
     let (api, session) = Recorder::connect().await;
     let token = session.label().to_owned();
     let id = "b".repeat(64);
-    let network = format!(r#"{{"name":"net","id":"{id}","labels":{{"{LABEL}":"{token}"}}}}"#);
-    let volume = format!(r#"{{"Name":"vol","Labels":{{"{LABEL}":"{token}"}}}}"#);
+    let network = format!(
+        r#"{{"name":"tc-01ARZ3NDEKTSV4RRFFQ69G5FAV","id":"{id}","labels":{{"{LABEL}":"{token}"}}}}"#
+    );
+    let volume =
+        format!(r#"{{"Name":"tc-01ARZ3NDEKTSV4RRFFQ69G5FAW","Labels":{{"{LABEL}":"{token}"}}}}"#);
     let n = network.clone();
     let v = volume.clone();
     let client = tokio::spawn(async move {
@@ -182,15 +192,33 @@ async fn ownership_is_checked_before_non_forcing_delete() {
         );
     });
     respond(api.expect("POST", "volumes/create"), 201, &volume);
+    respond(
+        api.expect("GET", "volumes/tc-01ARZ3NDEKTSV4RRFFQ69G5FAW/json"),
+        200,
+        &volume,
+    );
     respond(api.expect("POST", "networks/create"), 200, &network);
+    respond(
+        api.expect("GET", "networks/tc-01ARZ3NDEKTSV4RRFFQ69G5FAV/json"),
+        200,
+        &network,
+    );
     client.await.unwrap();
     respond(
-        api.expect("GET", "networks/net/json"),
+        api.expect("GET", "networks/tc-01ARZ3NDEKTSV4RRFFQ69G5FAV/json"),
         200,
         &network.replace(&token, "foreign"),
     );
     for code in [409, 204] {
-        respond(api.expect("GET", "volumes/vol/json"), 200, &volume);
-        respond(api.expect("DELETE", "volumes/vol"), code, "");
+        respond(
+            api.expect("GET", "volumes/tc-01ARZ3NDEKTSV4RRFFQ69G5FAW/json"),
+            200,
+            &volume,
+        );
+        respond(
+            api.expect("DELETE", "volumes/tc-01ARZ3NDEKTSV4RRFFQ69G5FAW"),
+            code,
+            "",
+        );
     }
 }

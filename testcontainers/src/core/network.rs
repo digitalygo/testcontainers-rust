@@ -16,7 +16,8 @@ use crate::core::{
 /// Cloning this value copies its aliases; sharing a network name does not share aliases.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkAttachment {
-    name: String,
+    pub(crate) name: String,
+    pub(crate) managed: Option<super::managed::Managed>,
     aliases: Vec<String>,
 }
 
@@ -25,10 +26,20 @@ impl NetworkAttachment {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
+            managed: None,
             aliases: Vec::new(),
         }
     }
-    /// The network name or legacy Docker network mode.
+    /// Requests a private network in native Podman remove mode. Clone before
+    /// adding aliases to attach multiple containers to the same network.
+    pub fn managed() -> Self {
+        Self {
+            managed: Some(Default::default()),
+            ..Self::new("")
+        }
+    }
+
+    /// The network name or legacy Docker network mode. Empty for an unallocated managed network.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -116,11 +127,19 @@ impl NetworkAttachments {
     pub(crate) fn as_slice(&self) -> &[NetworkAttachment] {
         &self.0
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [NetworkAttachment] {
+        &mut self.0
+    }
     pub(crate) fn first_name(&self) -> Option<&str> {
         self.0.first().map(NetworkAttachment::name)
     }
     pub(crate) fn add(&mut self, attachment: NetworkAttachment) {
-        if let Some(existing) = self.0.iter_mut().find(|item| item.name == attachment.name) {
+        if let Some(existing) = self
+            .0
+            .iter_mut()
+            .find(|item| item.managed == attachment.managed && item.name == attachment.name)
+        {
             for alias in attachment.aliases {
                 if !existing.aliases.contains(&alias) {
                     existing.aliases.push(alias);
@@ -141,7 +160,9 @@ impl NetworkAttachments {
     }
     pub(crate) fn validate(&self) -> Result<(), NetworkConfigurationError> {
         for network in &self.0 {
-            if network.name.is_empty() || network.aliases.iter().any(String::is_empty) {
+            if (network.managed.is_none() && network.name.is_empty())
+                || network.aliases.iter().any(String::is_empty)
+            {
                 return Err(NetworkConfigurationError::EmptyName);
             }
             if network.name == "container:" {

@@ -53,6 +53,31 @@ impl Trace {
             .count()
     }
 
+    pub fn named_paths(&self) -> Vec<String> {
+        let mut paths = Vec::new();
+        for (route, _) in self.calls.lock().unwrap().iter() {
+            let Some(path) = route
+                .strip_prefix(&format!("GET {API}/"))
+                .and_then(|r| r.strip_suffix("/json"))
+            else {
+                continue;
+            };
+            if let Some(("networks" | "volumes", name)) = path.split_once('/') {
+                if name.starts_with("tc-") && name.len() == 29 && !paths.iter().any(|p| p == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+        paths
+    }
+
+    pub fn created(&self, kind: &str, status: u16) -> bool {
+        self.calls
+            .lock()
+            .unwrap()
+            .contains(&(format!("POST {API}/{kind}/create"), status))
+    }
+
     pub fn check(&self) {
         assert_eq!(self.count("rejected"), 0);
         assert!(self.count("/info") > 0);

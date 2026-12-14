@@ -150,6 +150,16 @@ where
             .validate()
             .map_err(ClientError::from)?;
 
+        #[cfg(feature = "reusable-containers")]
+        let reusable = container_req.reuse() != crate::ReuseDirective::Never;
+        #[cfg(not(feature = "reusable-containers"))]
+        let reusable = false;
+        let attachments = container_req.networks().iter().any(|n| n.managed.is_some())
+            || container_req.mounts().any(|m| m.managed.is_some());
+        if attachments {
+            crate::core::client::require_managed_podman(reusable)?;
+        }
+
         #[cfg(feature = "host-port-exposure")]
         let host_port_exposure = {
             if container_req.host_port_exposures().is_some() {
@@ -162,11 +172,17 @@ where
         #[cfg(target_os = "linux")]
         client.validate_podman_request(&container_req)?;
 
-        #[cfg(feature = "reusable-containers")]
-        let reusable = container_req.reuse() != crate::ReuseDirective::Never;
-        #[cfg(not(feature = "reusable-containers"))]
-        let reusable = false;
         let managed = !reusable && client.config.command() == crate::core::env::Command::Remove;
+        if attachments && (!client.is_podman() || !managed) {
+            return Err(ClientError::UnsupportedPodman(
+                "managed attachments require native Podman remove mode",
+            )
+            .into());
+        }
+        #[cfg(target_os = "linux")]
+        if attachments {
+            client.check_managed_attachments(&container_req).await?;
+        }
         let mut create_options: Option<CreateContainerOptions> = None;
 
         let extra_hosts: Vec<_> = container_req
@@ -295,16 +311,21 @@ where
             });
         }
 
+        // Resolve runtime names on a private copy, not the public request.
+        #[cfg(target_os = "linux")]
+        let mut networks = std::borrow::Cow::Borrowed(&container_req.networks);
+        #[cfg(not(target_os = "linux"))]
+        let networks = &container_req.networks;
         let network = if client.is_podman() {
             #[cfg(target_os = "linux")]
             client
-                .prepare_podman_networks(container_req.networks(), managed)
+                .prepare_podman_networks(networks.to_mut().as_mut_slice())
                 .await?;
             Vec::new()
         } else {
             container_req.networks.resolve(&client).await?
         };
-        container_req.networks.configure_network_mode(&mut config);
+        networks.configure_network_mode(&mut config);
 
         let mut options_builder: Option<CreateContainerOptionsBuilder> = None;
 
@@ -337,7 +358,18 @@ where
         config.env = Some(envs);
 
         // mounts and volumes
-        let mounts: Vec<_> = container_req.mounts().map(Into::into).collect();
+        let (mounts, explicit_volumes): (Vec<_>, Vec<String>) = if client.is_podman() {
+            #[cfg(target_os = "linux")]
+            {
+                client
+                    .prepare_podman_mounts(container_req.mounts().collect())
+                    .await?
+            }
+            #[cfg(not(target_os = "linux"))]
+            unreachable!()
+        } else {
+            (container_req.mounts().map(Into::into).collect(), Vec::new())
+        };
 
         if !mounts.is_empty() {
             config.host_config = config.host_config.map(|mut host_config| {
@@ -440,9 +472,7 @@ where
             .host_config
             .as_ref()
             .and_then(|host| host.network_mode.clone());
-        config.networking_config = container_req
-            .networks
-            .endpoint_config(primary_network.as_deref());
+        config.networking_config = networks.endpoint_config(primary_network.as_deref());
 
         let cmd: Vec<_> = container_req.cmd().map(|v| v.to_string()).collect();
         if !cmd.is_empty() {
@@ -451,7 +481,12 @@ where
 
         // create the container with options
         let create_result = client
-            .create_container(create_options.clone(), config.clone(), managed)
+            .create_container(
+                create_options.clone(),
+                config.clone(),
+                managed,
+                &explicit_volumes,
+            )
             .await;
         let container_id = match create_result {
             Ok(id) => Ok(id),
@@ -467,7 +502,7 @@ where
                     )
                     .await?;
                 client
-                    .create_container(create_options, config, managed)
+                    .create_container(create_options, config, managed, &explicit_volumes)
                     .await
             }
             res => res,
@@ -479,8 +514,7 @@ where
         if client.is_podman() && !managed {
             guard.disarm();
         }
-        container_req
-            .networks
+        networks
             .connect_remaining(&client, &container_id, primary_network.as_deref())
             .await?;
 

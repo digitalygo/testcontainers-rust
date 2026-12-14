@@ -48,6 +48,36 @@ allocations are not registered. The Docker watchdog does not run in this mode.
 Images are not removed. Live testing used Linux with SELinux disabled; no
 SELinux policy changes or relabeling are performed by the SDK.
 
+To share temporary storage or a network, clone a managed attachment. The SDK
+allocates it on first use and keeps the session alive while a clone is held.
+Each new attachment gets a private name with a timestamp and 80 bits of OS
+randomness encoded as a ULID. No storage is added by default.
+
+```rust
+use testcontainers::{core::{Mount, NetworkAttachment}, GenericImage, ImageExt};
+
+let network = NetworkAttachment::managed();
+let volume = Mount::managed_volume("/shared");
+let web = GenericImage::new("docker.io/library/nginx", "alpine")
+    .with_network(network.clone().with_alias("web"))
+    .with_mount(volume.clone());
+let peer = GenericImage::new("docker.io/library/alpine", "3.23")
+    .with_network(network)
+    .with_mount(volume);
+```
+
+Managed attachments require native Podman, remove mode and no reuse. Explicit
+network names and `Mount::volume_mount` remain caller-owned in native mode,
+even when the SDK creates them. Remove them yourself when no longer needed.
+The helper retries with a fresh name only after a confirmed collision, up to
+three attempts. After a failed or cancelled allocation the handle cannot start
+a second create. The helper checks uncertain results during bounded cleanup.
+A prolonged outage or a busy resource can prevent removal.
+
+This protects concurrent SDK jobs under one user, not deliberate deletion and
+recreation with copied names or labels. Libpod 5.4.2 cannot atomically check
+ownership and remove a named object. Do not rename or replace managed resources.
+
 With `reusable-containers`, native reuse requires the same explicit scope,
 requested image descriptor and current local image ID. `CurrentSession` also
 requires the same process session. `Always` can match across sessions. Earlier

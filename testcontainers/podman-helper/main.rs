@@ -45,26 +45,63 @@ fn is_id(s: &str) -> bool {
 }
 
 fn is_name(s: &str) -> bool {
-    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    s.strip_prefix("tc-").is_some_and(|id| {
+        id.len() == 26
+            && matches!(id.as_bytes()[0], b'0'..=b'7')
+            && id
+                .bytes()
+                .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Ownership {
+    Mine,
+    Foreign,
+    Unknown,
+}
+
+fn ownership(
+    kind: Kind,
+    item: &Value<'_>,
+    key: &str,
+    session: &str,
+    network_id: Option<&str>,
+) -> Ownership {
+    if kind.key(item) != Some(key) {
+        return Ownership::Unknown;
+    }
+    let (parent, field) = match kind {
+        Kind::Container => (item.field("Config"), "Labels"),
+        Kind::Network => {
+            let Some(id) = item.text("id").filter(|s| is_id(s)) else {
+                return Ownership::Unknown;
+            };
+            if network_id.is_some_and(|expected| id != expected) {
+                return Ownership::Foreign;
+            }
+            (item, "labels")
+        }
+        Kind::Volume => (item, "Labels"),
+    };
+    let Value::Object(fields) = parent else {
+        return Ownership::Unknown;
+    };
+    match fields.get(field) {
+        // Libpod can omit an empty label map or encode it as null.
+        None | Some(Value::Null) => Ownership::Foreign,
+        Some(Value::Object(labels)) if labels.values().all(|v| matches!(v, Value::String(_))) => {
+            match labels.get(LABEL) {
+                Some(Value::String(value)) if *value == session => Ownership::Mine,
+                _ => Ownership::Foreign,
+            }
+        }
+        _ => Ownership::Unknown,
+    }
 }
 
 fn owned(kind: Kind, item: &Value<'_>, key: &str, session: &str, network_id: Option<&str>) -> bool {
-    let labels = match kind {
-        Kind::Container => item.field("Config").field("Labels"),
-        Kind::Network => {
-            if !item
-                .text("id")
-                .is_some_and(|id| is_id(id) && network_id.is_none_or(|expected| id == expected))
-            {
-                return false;
-            }
-            item.field("labels")
-        }
-        Kind::Volume => item.field("Labels"),
-    };
-    kind.key(item) == Some(key) && labels.text(LABEL) == Some(session)
+    ownership(kind, item, key, session, network_id) == Ownership::Mine
 }
 
 #[derive(Default)]
@@ -98,9 +135,44 @@ impl Ledger {
         // Reserve before submission. A timeout, malformed success or lost reply
         // leaves this discovery obligation intact, including after parent death.
         let pending = (kind, name.to_owned());
+        if kind != Kind::Container {
+            if self.uncertain.contains(&pending) {
+                return Err(io::Error::other("unresolved Podman allocation"));
+            }
+            // Another handle already reserved this exact name successfully.
+            // Redraw without submitting a second POST or sharing its resource.
+            if self.objects.iter().any(|(k, n, _)| *k == kind && n == name) {
+                return Ok((protocol::COLLISION, Vec::new()));
+            }
+        }
         let fresh = self.uncertain.insert(pending.clone());
         let route = format!("{}/create", kind.collection());
         let (code, bytes) = request(socket, "POST", &route, body)?;
+        if kind != Kind::Container && !(200..300).contains(&code) {
+            // Libpod 5.4.2 reports duplicate networks as 409 and duplicate
+            // volumes as 500. Neither status alone proves a collision.
+            let cause = json::parse(&bytes).and_then(|v| v.text("cause"));
+            if matches!(
+                (kind, code, cause),
+                (Kind::Network, 409, Some("network already exists"))
+                    | (Kind::Volume, 500, Some("volume already exists"))
+            ) {
+                let (status, data) = request(
+                    socket,
+                    "GET",
+                    &format!("{}/{name}/json", kind.collection()),
+                    &[],
+                )?;
+                if status == 200 {
+                    let item = json::parse(&data).ok_or(io::ErrorKind::InvalidData)?;
+                    if ownership(kind, &item, name, token, None) == Ownership::Foreign {
+                        self.uncertain.remove(&pending);
+                        return Ok((protocol::COLLISION, Vec::new()));
+                    }
+                }
+            }
+            return Ok((code, bytes));
+        }
         if (200..300).contains(&code) {
             let item = json::parse(&bytes).ok_or(io::ErrorKind::InvalidData)?;
             let key = kind
@@ -117,6 +189,29 @@ impl Ledger {
             } else {
                 None
             };
+            if kind != Kind::Container {
+                if !matches!((kind, code), (Kind::Network, 200) | (Kind::Volume, 201))
+                    || !owned(kind, &item, name, token, id.as_deref())
+                {
+                    return Err(io::Error::other("unverified Podman create reply"));
+                }
+                // Pin the response identity even when readback is interrupted.
+                self.objects.insert((kind, key.to_owned(), id.clone()));
+                let (status, data) = request(
+                    socket,
+                    "GET",
+                    &format!("{}/{name}/json", kind.collection()),
+                    &[],
+                )?;
+                if status != 200
+                    || !json::parse(&data)
+                        .is_some_and(|v| owned(kind, &v, name, token, id.as_deref()))
+                {
+                    return Err(io::Error::other("unverified Podman allocation"));
+                }
+                self.uncertain.remove(&pending);
+                return Ok((code, bytes));
+            }
             self.objects.insert((kind, key.to_owned(), id));
         }
         if fresh && code < 500 {
@@ -125,46 +220,44 @@ impl Ledger {
         Ok((code, bytes))
     }
 
-    fn discover(&mut self, socket: &Endpoint, token: &str) {
-        for kind in [Kind::Container, Kind::Network, Kind::Volume] {
-            if !self.uncertain.iter().any(|(k, _)| *k == kind) {
-                continue;
-            }
-            let all = if kind == Kind::Container {
-                "all=true&"
-            } else {
-                ""
-            };
-            let route = format!(
-                "{}/json?{all}filters=%7B%22label%22%3A%5B%22{LABEL}%3D{token}%22%5D%7D",
-                kind.collection()
-            );
-            let Ok((200, body)) = request(socket, "GET", &route, &[]) else {
-                continue;
-            };
-            let Some(Value::Array(items)) = json::parse(&body) else {
-                continue;
-            };
-            for item in items {
-                let Some(key) = kind.key(&item) else { continue };
-                if kind != Kind::Container && !self.uncertain.contains(&(kind, key.to_owned())) {
-                    continue;
+    fn discover(&mut self, socket: &Endpoint, token: &str, end: Instant) {
+        self.uncertain.retain(|(kind, name)| {
+            if Instant::now() >= end { return true; }
+            if *kind == Kind::Container {
+                let route = format!("containers/json?all=true&filters=%7B%22label%22%3A%5B%22{LABEL}%3D{token}%22%5D%7D");
+                if let Ok((200, bytes)) = request(socket, "GET", &route, &[]) {
+                    if let Some(Value::Array(items)) = json::parse(&bytes) {
+                        for item in items {
+                            if let Some(key) = kind.key(&item) {
+                                self.objects.insert((*kind, key.to_owned(), None));
+                            }
+                        }
+                    }
                 }
-                let id = if kind == Kind::Network {
-                    let Some(id) = item.text("id").filter(|s| is_id(s)) else {
-                        continue;
-                    };
-                    Some(id.to_owned())
-                } else {
-                    None
-                };
-                self.objects.insert((kind, key.to_owned(), id));
+                return true;
             }
-        }
+            // An interrupted readback already has a pinned sweep obligation.
+            // Never rediscover it by name with a different immutable ID.
+            if self.objects.iter().any(|(k, n, _)| k == kind && n == name) { return false; }
+            // No list or prefix matching for named resources. Even a 404 can
+            // race a late commit after a lost POST, so keep polling until expiry.
+            let route = format!("{}/{name}/json", kind.collection());
+            let Ok((200, bytes)) = request(socket, "GET", &route, &[]) else { return true };
+            let Some(item) = json::parse(&bytes) else { return true };
+            match ownership(*kind, &item, name, token, None) {
+                Ownership::Unknown => return true,
+                Ownership::Foreign => return false,
+                Ownership::Mine => {
+                    let id = if *kind == Kind::Network { item.text("id").map(str::to_owned) } else { None };
+                    self.objects.insert((*kind, name.clone(), id));
+                }
+            }
+            false
+        });
     }
 
     fn sweep(&mut self, socket: &Endpoint, token: &str, end: Instant) {
-        self.discover(socket, token);
+        self.discover(socket, token, end);
         self.objects.retain(|(kind, key, network_id)| {
             if Instant::now() >= end {
                 return true;
@@ -178,8 +271,10 @@ impl Ledger {
             let Some(item) = json::parse(&body) else {
                 return true;
             };
-            if !owned(*kind, &item, key, token, network_id.as_deref()) {
-                return false;
+            match ownership(*kind, &item, key, token, network_id.as_deref()) {
+                Ownership::Unknown => return true,
+                Ownership::Foreign => return false,
+                Ownership::Mine => (),
             }
             // NetworkRm checks references by *name*, not by ID. Never ask
             // Podman to remove dependencies, volumes or attached containers.

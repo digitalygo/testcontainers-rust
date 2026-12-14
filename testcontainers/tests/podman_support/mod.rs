@@ -58,6 +58,15 @@ pub fn command(mode: &str) -> Command {
 
 /// The observer connects directly, never through the SDK recorder. Resource
 /// absence requires a real 404, never an I/O failure or arbitrary client error.
+#[derive(PartialEq, Eq)]
+pub struct Identity {
+    pub id: String,
+    pub session: String,
+    pub network: String,
+    pub network_id: String,
+    pub volume: String,
+}
+
 pub struct Host {
     client: Client,
     pub info: Value,
@@ -154,19 +163,124 @@ impl Host {
         }
     }
 
-    pub fn running(&self, name: &str) -> (String, String) {
-        let c = self.inspect("containers", name).unwrap();
-        assert_eq!(c["Config"]["Labels"][LABEL], name);
-        assert_eq!(c["State"]["Running"], true);
+    fn listed(&self, kind: &str, label: &str, value: &str) -> Vec<Value> {
+        let all = if kind == "containers" {
+            "all=true&"
+        } else {
+            ""
+        };
+        let route =
+            format!("{kind}/json?{all}filters=%7B%22label%22%3A%5B%22{label}%3D{value}%22%5D%7D");
+        serde_json::from_reader(
+            self.client
+                .get(url(&route))
+                .send()
+                .unwrap()
+                .error_for_status()
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    pub fn pending(&self, live: &Identity) -> Identity {
+        let mut items = self.listed("containers", LABEL, &self.scope);
+        items.retain(|v| v["Id"] != live.id);
+        assert_eq!(items.len(), 1);
+        self.identity(items[0]["Id"].as_str().unwrap(), false)
+    }
+
+    pub fn identity(&self, id: &str, running: bool) -> Identity {
+        let c = self.inspect("containers", id).unwrap();
+        assert_eq!(c["Id"], id);
+        assert_eq!(c["Config"]["Labels"][LABEL], self.scope);
+        assert_eq!(c["State"]["Running"], running);
         let session = c["Config"]["Labels"][SESSION].as_str().unwrap();
         assert_eq!(session.len(), 64);
-        for (kind, key) in [("networks", "labels"), ("volumes", "Labels")] {
+        let named = |kind, key: &str, labels: &str| {
+            let items = self.listed(kind, SESSION, session);
+            assert_eq!(items.len(), 1);
+            let name = items[0][key].as_str().unwrap();
+            let ulid = name.strip_prefix("tc-").unwrap();
+            assert_eq!(ulid.len(), 26);
+            assert!(
+                ulid.as_bytes()[0] <= b'7'
+                    && ulid
+                        .bytes()
+                        .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+            );
             let object = self.inspect(kind, name).unwrap();
-            assert!(object[key][SESSION] == session);
+            assert_eq!(object[key], name);
+            assert!(object[labels][SESSION] == session);
+            (name.to_owned(), object)
+        };
+        let (network, net) = named("networks", "name", "labels");
+        let network_id = net["id"].as_str().unwrap().to_owned();
+        assert_eq!(network_id.len(), 64);
+        let (volume, _) = named("volumes", "Name", "Labels");
+        assert_ne!(volume, network);
+        if running {
+            assert!(c["NetworkSettings"]["Networks"][&network].is_object());
+            assert!(c["Mounts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["Name"] == volume));
         }
-        let id = c["Id"].as_str().unwrap();
-        eprintln!("{name} ({id}) running; network and volume present");
-        (id.to_owned(), session.to_owned())
+        eprintln!("container={id} running={running} network={network} id={network_id} volume={volume} verified");
+        Identity {
+            id: id.to_owned(),
+            session: session.to_owned(),
+            network,
+            network_id,
+            volume,
+        }
+    }
+
+    pub fn gone(&self, identity: &Identity) {
+        for (kind, key) in [
+            ("containers", &identity.id),
+            ("networks", &identity.network),
+            ("networks", &identity.network_id),
+            ("volumes", &identity.volume),
+        ] {
+            eventually(|| {
+                self.client
+                    .get(url(&format!("{kind}/{key}/json")))
+                    .send()
+                    .is_ok_and(|r| r.status().as_u16() == 404)
+            });
+            eprintln!("{kind}/{key}: 404");
+        }
+    }
+
+    pub fn await_named_cleanup(&self, trace: &Trace) {
+        for path in trace.named_paths() {
+            eventually(|| {
+                self.client
+                    .get(url(&format!("{path}/json")))
+                    .send()
+                    .is_ok_and(|r| r.status().as_u16() == 404)
+            });
+            eprintln!("{path}: 404");
+        }
+    }
+
+    pub fn remove_explicit(&self, trace: &Trace) {
+        for (kind, key, labels, status) in [
+            ("networks", "name", "labels", 200),
+            ("volumes", "Name", "Labels", 201),
+        ] {
+            assert!(trace.created(kind, status));
+            let item = self.inspect(kind, &self.scope).unwrap();
+            assert_eq!(item[key], self.scope);
+            assert!(item[labels][SESSION].is_null());
+            eprintln!(
+                "{kind}/{} created by request, still caller-owned",
+                self.scope
+            );
+            self.delete(&format!("{kind}/{}", self.scope));
+            assert!(self.inspect(kind, &self.scope).is_none());
+        }
     }
 
     pub fn create_external(&self) {
@@ -185,6 +299,33 @@ impl Host {
                 .unwrap()
                 .error_for_status()
                 .unwrap();
+        }
+    }
+
+    pub fn duplicate_status(&self) {
+        for (kind, body, status) in [
+            ("networks", json!({"name":self.scope}), 409),
+            ("volumes", json!({"Name":self.scope}), 500),
+        ] {
+            let reply = self
+                .client
+                .post(url(&format!("{kind}/create")))
+                .header("Content-Type", "application/json")
+                .body(body.to_string())
+                .send()
+                .unwrap();
+            let code = reply.status().as_u16();
+            let error: Value = serde_json::from_reader(reply).unwrap();
+            eprintln!("{kind} duplicate: {code} cause={}", error["cause"]);
+            assert_eq!(code, status);
+            assert_eq!(
+                error["cause"],
+                if kind == "networks" {
+                    "network already exists"
+                } else {
+                    "volume already exists"
+                }
+            );
         }
     }
 

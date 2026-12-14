@@ -61,6 +61,7 @@ mod podman_cleanup;
 pub use factory::docker_client_instance;
 #[cfg(any(feature = "docker-compose", feature = "host-port-exposure"))]
 pub(crate) use factory::require_docker;
+pub(crate) use factory::require_managed_podman;
 
 static IN_A_CONTAINER: OnceCell<bool> = OnceCell::const_new();
 
@@ -517,11 +518,17 @@ impl Client {
         options: Option<CreateContainerOptions>,
         config: ContainerCreateBody,
         _managed: bool,
+        _explicit_volumes: &[String],
     ) -> Result<String, ClientError> {
         #[cfg(target_os = "linux")]
         if let Backend::Podman(p) = &self.backend {
             return p
-                .create(options.unwrap_or_default(), config, _managed)
+                .create(
+                    options.unwrap_or_default(),
+                    config,
+                    _managed,
+                    _explicit_volumes,
+                )
                 .await;
         }
         self.docker()?

@@ -16,6 +16,21 @@ fn podman_selected() -> Result<bool, ClientError> {
     }
 }
 
+pub(crate) fn require_managed_podman(reusable: bool) -> Result<(), ClientError> {
+    if !podman_selected()? || reusable {
+        return Err(ClientError::UnsupportedPodman(
+            "managed attachments require native Podman without reuse",
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    if super::env::Config::podman()?.command() != super::env::Command::Remove {
+        return Err(ClientError::UnsupportedPodman(
+            "managed attachments require remove mode",
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn require_docker(operation: &'static str) -> Result<(), ClientError> {
     if podman_selected()? {
         return Err(ClientError::UnsupportedPodman(operation));

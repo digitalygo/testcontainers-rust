@@ -13,10 +13,13 @@ use std::{
     time::Duration,
 };
 
-use podman_support::{command, eventually, Host, LABEL};
+use podman_support::{command, eventually, Host, Identity, LABEL};
 use serde_json::json;
 use testcontainers::{
-    core::{wait::ExitWaitStrategy, CmdWaitFor, ExecCommand, IntoContainerPort, Mount, WaitFor},
+    core::{
+        wait::ExitWaitStrategy, CmdWaitFor, ExecCommand, Healthcheck, IntoContainerPort, Mount,
+        NetworkAttachment, WaitFor,
+    },
     runners::{AsyncBuilder, AsyncRunner},
     GenericBuildableImage, GenericImage, ImageExt,
 };
@@ -132,7 +135,18 @@ fn cached_http_dns_mounts_and_exit() {
     }
     // Deliberately omit CONTAINER_HOST to exercise XDG discovery.
     let mut child = host.launch("http", "", &host.scope);
+    let identity = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ready(&host, &mut child, &host.scope)
+    }));
+    if identity.is_err() {
+        drop(child.stdin.take());
+        host.await_named_cleanup(&trace);
+    }
+    let identity = identity.unwrap();
     let status = child.wait().unwrap();
+    host.gone(&identity);
+    assert_eq!(trace.count("/networks/create"), 1);
+    assert_eq!(trace.count("/volumes/create"), 1);
     host.absent(&host.scope);
     host.absent(&format!("{}-peer", host.scope));
     assert!(status.success());
@@ -153,20 +167,31 @@ fn cached_http_dns_mounts_and_exit() {
 
 async fn http(name: &str, dir: &Path) -> anyhow::Result<()> {
     fs::write(dir.join("index.html"), name)?;
+    let network = NetworkAttachment::managed();
+    let volume = Mount::managed_volume("/shared");
     let server = GenericImage::new("docker.io/library/nginx", "alpine")
         .with_exposed_port(80.tcp())
         .with_wait_for(WaitFor::message_on_stderr("start worker processes"))
-        .with_network((name, ["web"]))
+        .with_network(network.clone().with_alias("web"))
         .with_startup_timeout(Duration::from_secs(180))
         .with_mount(Mount::bind_mount(
             dir.join("index.html").display().to_string(),
             "/usr/share/nginx/html/index.html",
         ))
-        .with_mount(Mount::volume_mount(name, "/shared"))
+        .with_mount(volume.clone())
+        .with_health_check(
+            Healthcheck::cmd_shell("true")
+                .with_interval(Duration::from_secs(1))
+                .with_timeout(Duration::from_secs(5))
+                .with_retries(3),
+        )
+        .with_ready_conditions(vec![WaitFor::healthcheck()])
         .with_container_name(name)
         .with_label(LABEL, name)
         .start()
         .await?;
+    server.pause().await?;
+    server.unpause().await?;
     assert!(server.is_running().await?);
     assert_eq!(server.exit_code().await?, None);
     let port = server.get_host_port_ipv4(80.tcp()).await?;
@@ -200,15 +225,15 @@ async fn http(name: &str, dir: &Path) -> anyhow::Result<()> {
     let peer = alpine()
         .with_wait_for(WaitFor::message_on_stdout(name))
         .with_wait_for(WaitFor::exit(ExitWaitStrategy::new().with_exit_code(23)))
-        .with_network(name)
+        .with_network(network)
         .with_startup_timeout(Duration::from_secs(180))
-        .with_mount(Mount::volume_mount(name, "/read"))
+        .with_mount(volume)
         .with_container_name(format!("{name}-peer"))
         .with_label(LABEL, name)
         .with_cmd([
             "sh",
             "-ec",
-            "test \"$(cat /read/data)\" = written; wget -T 5 -qO- http://web/; exit 23",
+            "test \"$(cat /shared/data)\" = written; wget -T 5 -qO- http://web/; exit 23",
         ])
         .start()
         .await?;
@@ -217,6 +242,8 @@ async fn http(name: &str, dir: &Path) -> anyhow::Result<()> {
     peer.rm().await?;
     assert!(String::from_utf8(server.stdout_to_vec().await?)?.contains("GET / HTTP"));
     assert!(String::from_utf8(server.stderr_to_vec().await?)?.contains("start worker processes"));
+    fs::write(dir.join(name), server.id())?;
+    let _ = std::io::stdin().read(&mut [0])?;
     server.stop().await?;
     assert!(!server.is_running().await?);
     server.rm().await?;
@@ -399,11 +426,11 @@ async fn hold(name: &str, dir: &Path) -> anyhow::Result<()> {
     let external = env::var("TC_NATIVE_SCOPE")?;
     let c = alpine()
         .with_wait_for(WaitFor::message_on_stdout("ready"))
-        .with_networks([name, &external])
-        .with_mount(Mount::volume_mount(name, "/managed"))
-        .with_mount(Mount::volume_mount(external, "/external"))
-        .with_container_name(name)
-        .with_label(LABEL, name)
+        .with_network(NetworkAttachment::managed())
+        .add_network(&external)
+        .with_mount(Mount::managed_volume("/managed"))
+        .with_mount(Mount::volume_mount(&external, "/external"))
+        .with_label(LABEL, &external)
         .with_cmd(["sh", "-c", "echo ready; exec sleep 300"])
         .start()
         .await?;
@@ -414,15 +441,13 @@ async fn hold(name: &str, dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn ready(host: &Host, child: &mut Child, name: &str) -> (String, String) {
+fn ready(host: &Host, child: &mut Child, name: &str) -> Identity {
     let marker = host.dir.path().join(name);
     eventually(|| {
         assert!(child.try_wait().unwrap().is_none(), "fixture exited early");
         marker.metadata().is_ok_and(|m| m.len() == 64)
     });
-    let identity = host.running(name);
-    assert_eq!(fs::read_to_string(marker).unwrap(), identity.0);
-    identity
+    host.identity(&fs::read_to_string(marker).unwrap(), true)
 }
 
 fn crash(mut child: Child) {
@@ -430,6 +455,52 @@ fn crash(mut child: Child) {
     child.kill().unwrap();
     assert_eq!(child.wait().unwrap().signal(), Some(9));
     eprintln!("owned fixture {} exited via SIGKILL", child.id());
+}
+
+#[test]
+fn managed_attachments_reject_retention_and_docker_before_connecting() {
+    for (provider, mode, action) in [
+        ("docker", "managed-invalid", "remove"),
+        ("podman", "managed-invalid", "keep"),
+        #[cfg(feature = "reusable-containers")]
+        ("podman", "managed-reuse", "remove"),
+    ] {
+        assert!(command(mode)
+            .env("TESTCONTAINERS_PROVIDER", provider)
+            .env("TESTCONTAINERS_COMMAND", action)
+            .env("CONTAINER_HOST", "unix:///nonexistent/podman.sock")
+            .env("DOCKER_HOST", "unix:///nonexistent/docker.sock")
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+#[test]
+#[ignore = "requires rootless Podman"]
+fn explicitly_missing_names_stay_caller_owned() {
+    let host = Host::new();
+    let (trace, endpoint) = host.proxy(None);
+    host.absent(&host.scope);
+    let status = host
+        .launch("explicit", &endpoint, &host.scope)
+        .wait()
+        .unwrap();
+    eventually(|| host.inspect("containers", &host.scope).is_none());
+    host.remove_explicit(&trace);
+    trace.check();
+    host.absent(&host.scope);
+    assert!(status.success());
+}
+
+#[test]
+#[ignore = "requires rootless Podman"]
+fn libpod_duplicate_status() {
+    let host = Host::new();
+    host.create_external();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| host.duplicate_status()));
+    host.check_external(true);
+    result.unwrap();
 }
 
 #[test]
@@ -445,9 +516,7 @@ fn cleanup_on_crash_and_lost_create_reply() {
     }));
     *trace.pause.lock().unwrap() = false;
     if outcome.is_err() {
-        for suffix in ["victim", "pending", "live"] {
-            host.absent(&format!("{}-{suffix}", host.scope));
-        }
+        host.await_named_cleanup(&trace);
     }
     host.check_external(true);
     if let Err(error) = outcome {
@@ -459,14 +528,17 @@ fn cleanup_on_crash_and_lost_create_reply() {
 fn run_crash_probes(host: &Host, endpoint: &str, trace: &podman_support::Trace) {
     let live_name = format!("{}-live", host.scope);
     let mut sibling = host.launch("hold", endpoint, &live_name);
-    let live_id = ready(host, &mut sibling, &live_name);
     let victim = format!("{}-victim", host.scope);
     let mut child = host.launch("hold", endpoint, &victim);
+    let live_id = ready(host, &mut sibling, &live_name);
     let victim_id = ready(host, &mut child, &victim);
-    assert!(live_id.1 != victim_id.1);
+    assert!(live_id.session != victim_id.session);
+    assert_ne!(live_id.network, victim_id.network);
+    assert_ne!(live_id.volume, victim_id.volume);
+    assert_ne!(live_id.id, victim_id.id);
     crash(child);
-    host.absent(&victim);
-    assert!(host.running(&live_name) == live_id);
+    host.gone(&victim_id);
+    assert!(host.identity(&live_id.id, true) == live_id);
     host.check_external(false);
 
     // Podman has committed the create, but the SDK has not seen its ID yet.
@@ -477,16 +549,17 @@ fn run_crash_probes(host: &Host, endpoint: &str, trace: &podman_support::Trace) 
         assert!(child.try_wait().unwrap().is_none());
         *trace.paused.lock().unwrap()
     });
-    let c = host.inspect("containers", &pending).unwrap();
-    assert_eq!(c["Config"]["Labels"][LABEL], pending);
+    let pending_id = host.pending(&live_id);
+    assert!(pending_id.session != live_id.session);
     crash(child);
     *trace.pause.lock().unwrap() = false;
-    host.absent(&pending);
-    assert!(host.running(&live_name) == live_id);
+    host.gone(&pending_id);
+    assert!(host.identity(&live_id.id, true) == live_id);
+    host.check_external(false);
     assert!(sibling.try_wait().unwrap().is_none());
     drop(sibling.stdin.take());
     assert!(sibling.wait().unwrap().success());
-    host.absent(&live_name);
+    host.gone(&live_id);
 }
 
 // A fresh process per consumer keeps discovery and singleton clients independent.
@@ -529,6 +602,16 @@ fn fixture() -> anyhow::Result<()> {
                         .map(|_| ())
                         .expect_err("Compose must not start a Docker client");
                         assert!(err.to_string().to_lowercase().contains("podman"), "{err}");
+                        let err = DockerCompose::with_containerised_client(&["unused.yml"])
+                            .await
+                            .map(|_| ())
+                            .expect_err("containerised Compose must reject native selection");
+                        assert!(err.to_string().to_lowercase().contains("podman"), "{err}");
+                        let mut local = DockerCompose::with_local_client(&["unused.yml"]);
+                        for result in [local.up().await, local.down().await] {
+                            let err = result.expect_err("local Compose must not run Docker");
+                            assert!(err.to_string().to_lowercase().contains("podman"), "{err}");
+                        }
                     }
                 }
                 "unsupported" => {
@@ -611,6 +694,36 @@ fn fixture() -> anyhow::Result<()> {
                             assert_eq!(request(scope).start().await?.id(), c.id());
                             fs::write(dir.join(&name), c.id())?;
                         }
+                    }
+                }
+                "explicit" => {
+                    let c = alpine()
+                        .with_container_name(&name)
+                        .with_label(LABEL, &name)
+                        .with_network(&name)
+                        .with_mount(Mount::volume_mount(&name, "/explicit"))
+                        .with_cmd(["sleep", "120"])
+                        .start()
+                        .await?;
+                    c.rm().await?;
+                }
+                "managed-invalid" | "managed-reuse" => {
+                    for req in [
+                        alpine().with_network(NetworkAttachment::managed()),
+                        alpine().with_mount(Mount::managed_volume("/data")),
+                    ] {
+                        #[cfg(feature = "reusable-containers")]
+                        let req = if mode == "managed-reuse" {
+                            req.with_reuse(testcontainers::ReuseDirective::Always)
+                        } else {
+                            req
+                        };
+                        assert!(req
+                            .start()
+                            .await
+                            .unwrap_err()
+                            .to_string()
+                            .contains("managed attachments"));
                     }
                 }
                 "hold" => hold(&name, &dir).await?,

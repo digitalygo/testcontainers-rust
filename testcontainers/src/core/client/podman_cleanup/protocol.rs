@@ -32,6 +32,8 @@ impl Endpoint {
 }
 
 pub(crate) const LABEL: &str = "org.testcontainers.rust.podman.session";
+// Private helper reply, never a Libpod HTTP status.
+pub(crate) const COLLISION: u16 = 1;
 pub(crate) const MAX: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]

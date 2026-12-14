@@ -165,6 +165,52 @@ fn script(replies: Vec<(String, u16, Value)>) -> (Podman, tokio::task::JoinHandl
     )
 }
 
+#[tokio::test]
+async fn cloned_attachments_reject_unresolved_or_foreign_session_before_creation() {
+    use crate::{
+        core::{managed::Allocation, Mount, NetworkAttachment},
+        GenericImage, ImageExt,
+    };
+    let client = || {
+        let (p, _server) = script(vec![]);
+        Arc::new(Client {
+            config: env::Config::podman().unwrap(),
+            backend: Backend::Podman(p),
+        })
+    };
+    let owner = client();
+    let network = NetworkAttachment::managed();
+    let volume = Mount::managed_volume("/data");
+    let req = GenericImage::new("example", "latest")
+        .with_network(network.clone().with_alias("one"))
+        .add_network(network.clone().with_alias("two"))
+        .add_network(NetworkAttachment::managed())
+        .with_mount(volume.clone());
+    assert_eq!(req.networks().len(), 2);
+    assert_eq!(req.networks()[0].aliases(), &["one", "two"]);
+    assert!(req.networks()[0].name().is_empty());
+    assert!(volume.source().is_none());
+    owner.check_managed_attachments(&req).await.unwrap();
+    *network.managed.unwrap().0.lock().await = Allocation::Ready {
+        client: owner.clone(),
+        name: "tc-01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        network_id: Some("a".repeat(64)),
+    };
+    assert!(client()
+        .check_managed_attachments(&req)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("another Podman session"));
+    *volume.managed.unwrap().0.lock().await = Allocation::Unresolved;
+    assert!(owner
+        .check_managed_attachments(&req)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("unresolved"));
+}
+
 #[test]
 fn rejects_unsafe_socket_metadata() {
     use std::{
@@ -235,6 +281,76 @@ async fn replaced_socket_never_receives_build() {
     );
     assert!(result.unwrap().is_err());
     drop(original);
+}
+
+#[tokio::test]
+async fn explicit_volume_waits_for_image_and_spec() {
+    use crate::core::Mount;
+    let name = "tc-01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for case in ["pull", "spec", "success"] {
+        let mut replies = vec![(
+            "GET /v5.4.2/libpod/images/demo/exists ".into(),
+            if case == "pull" { 404 } else { 204 },
+            Value::Null,
+        )];
+        if case == "pull" {
+            replies.push((
+                "POST /v5.4.2/libpod/images/pull?".into(),
+                403,
+                json!({"message":"registry denied"}),
+            ));
+        } else if case == "success" {
+            replies.extend([
+                (
+                    format!("GET /v5.4.2/libpod/volumes/{name}/exists "),
+                    404,
+                    Value::Null,
+                ),
+                (
+                    "POST /v5.4.2/libpod/volumes/create ".into(),
+                    201,
+                    json!({"Name":name}),
+                ),
+                (
+                    "POST /v5.4.2/libpod/containers/create ".into(),
+                    201,
+                    json!({"Id":"a".repeat(64)}),
+                ),
+            ]);
+        }
+        let (p, server) = script(replies);
+        let client = Arc::new(Client {
+            config: env::Config::podman().unwrap(),
+            backend: Backend::Podman(p),
+        });
+        let (mut mounts, explicit) = client
+            .prepare_podman_mounts(vec![&Mount::volume_mount(name, "/data")])
+            .await
+            .unwrap();
+        if case == "spec" {
+            mounts.push(Default::default());
+        }
+        let config = ContainerCreateBody {
+            image: Some("demo".into()),
+            host_config: Some(bollard::models::HostConfig {
+                mounts: Some(mounts),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let result = client
+            .create_container(None, config, false, &explicit)
+            .await;
+        server.await.unwrap();
+        match case {
+            "pull" => assert!(result.unwrap_err().to_string().contains("registry denied")),
+            "spec" => assert!(matches!(
+                result,
+                Err(ClientError::UnsupportedPodman("mount type"))
+            )),
+            _ => assert_eq!(result.unwrap(), "a".repeat(64)),
+        }
+    }
 }
 
 #[tokio::test]

@@ -138,6 +138,9 @@ fn response(mut input: impl BufRead) -> io::Result<Reply> {
         return Err(invalid.into());
     }
     let code: u16 = status.next().ok_or(invalid)?.parse().map_err(|_| invalid)?;
+    if !(100..600).contains(&code) {
+        return Err(invalid.into());
+    }
     let mut length: Option<usize> = None;
     let mut chunked = false;
     loop {
