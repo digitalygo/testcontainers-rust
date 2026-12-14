@@ -44,14 +44,13 @@ Following the [Compose merge rules](https://docs.docker.com/reference/compose-fi
 later files can supply partial services. They merge maps by key, replace `image`
 and the entire `command`, and combine dependency names. New ports and mounts
 append. Across files, identical TCP bindings coalesce (including omitted `/tcp`),
-and the last volume source wins for each target. Different bindings for the same
+and the last volume source and mode win for each target. Different bindings for the same
 container port fail. Each file must use supported fields and types even when a
-later file overrides them. The merged project must use every declared volume.
+later file overrides them. The merged project must use every declared resource.
 The supported fields are:
 
-- `services`: one to 16 services. Service and volume names use lowercase DNS
-  labels up to 63 characters, excluding `localhost`. Each service gets its name
-  as an alias on the private default network.
+- `services`: one to 16 services. Service and logical resource names use lowercase
+  DNS labels up to 63 characters, excluding `localhost`.
 - `image`: required, with a dotted registry host, no registry port and an explicit
   tag. The historical fixture `testcontainers/helloworld:1.3.0` alone expands
   to `docker.io/testcontainers/helloworld:1.3.0`. Missing images are pulled by
@@ -63,13 +62,41 @@ The supported fields are:
   nonempty string list, not a shell string. Quote numeric and boolean strings.
 - `depends_on`: nonempty list of service names for start ordering only.
   Lists have at most 64 entries. Scalar values have at most 4,096 bytes.
-- `volumes`: declare used names at the top level, for example `volumes: {cache: {}}`.
-  Service entries such as `volumes: ['cache:/data']` share a project-local
-  read-write volume. Use absolute targets with simple path segments. No host paths,
-  external resources, custom names or implicit mounts.
+- [Networks](https://docs.docker.com/reference/compose-file/networks/): declare
+  `networks: {front: {}, back: {}}` at the top level. A service with
+  `networks: [front, back]` gets its service name as a DNS alias on both bridges.
+  Lists combine by name across files. An omitted or empty merged list selects
+  `default`, the only network that needs no declaration. No mode, driver, IPAM,
+  explicit alias or network option settings are supported.
+- [Volumes](https://docs.docker.com/reference/compose-file/volumes/): declare
+  `volumes: {cache: {}}` at the top level. Use `volumes: ['cache:/data']` to
+  share storage, optionally with `:ro` or `:rw` (default). Targets must be
+  absolute with simple path segments. Host paths and driver options fail.
+
+An empty declaration (including a blank value) allocates a private ULID name
+per resource on first use. To use an existing DNS-enabled bridge or ordinary
+local named volume, declare `shared: {external: true}` under the corresponding
+collection. External bridges with custom static routes are unsupported.
+To look up a different runtime name, use
+`shared: {external: true, name: '${RESOURCE}'}`. Each nonempty declaration must
+specify the boolean `true`. Empty maps add no settings, and later explicit
+names replace earlier ones. Runtime names are at most 127 ASCII characters,
+start with a letter or digit and otherwise allow letters, digits, `_`, `-`
+and `.`. Consecutive dots, reserved modes and duplicate runtime names within
+one kind fail. Custom names for managed objects are not supported.
+
+Native mode inspects all externals before pulling images or allocating resources,
+then rechecks the exact name and network ID or volume creation time before each
+container create. Missing, mismatched and SDK-managed objects fail. Externals
+are never registered, labelled or removed by the project. This is not atomic:
+keep them stable throughout the project. If another actor deletes a volume after
+inspection, Libpod 5.4.2 can recreate it during container creation. Sharing a
+network also shares its DNS namespace and connectivity. Avoid colliding service
+names across jobs. A shared volume exposes its contents to attached services;
+normal engine initialization and writes through writable mounts still apply.
 
 Use remove mode and configure options before `up()`. Native projects always
-remove their volumes and keep images. `up()` rejects `with_remove_volumes(false)`
+remove their managed volumes and keep images. `up()` rejects `with_remove_volumes(false)`
 or `with_remove_images(true)` before allocation. Once the project starts or
 cleanup is pending, these calls log a warning and do not change the policy.
 `down()` reports the cleanup result, not an option error. An error does not

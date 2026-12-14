@@ -187,14 +187,95 @@ impl Client {
         Ok(project_image_config(&metadata)?)
     }
 
-    pub(crate) async fn create_project_service(
+    // A native inspect can resolve an ID or a prefix. Never accept that as
+    // proof that the exact named object exists. Volumes have no immutable ID.
+    pub(crate) async fn project_external(
         &self,
-        config: ContainerCreateBody,
+        name: &str,
+        network: bool,
     ) -> Result<String, ClientError> {
         let Backend::Podman(p) = &self.backend else {
             return Err(ClientError::UnsupportedPodman("not a Podman project"));
         };
-        let spec = spec::generate(Default::default(), config)?;
+        let collection = if network { "networks" } else { "volumes" };
+        let invalid = || ClientError::UnsupportedPodman("invalid external Compose resource");
+        let response = p
+            .api
+            .request(
+                Method::GET,
+                &format!("/{collection}/{name}/json"),
+                Bytes::new(),
+            )
+            .await?;
+        if response.status() != http::StatusCode::OK {
+            return Err(invalid());
+        }
+        let body = transport::collect(response.into_body()).await?;
+        if network {
+            #[derive(serde::Deserialize)]
+            struct Bridge {
+                name: String,
+                id: String,
+                driver: String,
+                dns_enabled: bool,
+                internal: bool,
+                labels: Option<HashMap<String, String>>,
+                options: Option<HashMap<String, String>>,
+                routes: Option<Vec<serde::de::IgnoredAny>>,
+            }
+            let item: Bridge = serde_json::from_slice(&body).map_err(|_| invalid())?;
+            if item.name != name
+                || item.id.len() != 64
+                || !item.id.bytes().all(|b| b.is_ascii_hexdigit())
+                || item.driver != "bridge"
+                || !item.dns_enabled
+                || item.internal
+                || item.labels.is_some_and(|m| m.contains_key(LABEL))
+                || item.options.is_some_and(|m| !m.is_empty())
+                || item.routes.is_some_and(|routes| !routes.is_empty())
+            {
+                return Err(invalid());
+            }
+            Ok(item.id)
+        } else {
+            #[derive(serde::Deserialize)]
+            struct NamedVolume {
+                #[serde(rename = "Anonymous", default)]
+                anonymous: bool,
+                #[serde(flatten)]
+                volume: bollard::models::Volume,
+            }
+            let item: NamedVolume = serde_json::from_slice(&body).map_err(|_| invalid())?;
+            let volume = item.volume;
+            if item.anonymous
+                || volume.name != name
+                || volume.driver != "local"
+                || volume.scope != Some(bollard::models::VolumeScopeEnum::LOCAL)
+                || !volume.options.is_empty()
+                || volume.labels.contains_key(LABEL)
+                || !Path::new(&volume.mountpoint).is_absolute()
+            {
+                return Err(invalid());
+            }
+            Ok(volume.created_at.ok_or_else(invalid)?.to_string())
+        }
+    }
+
+    pub(crate) async fn create_project_service(
+        &self,
+        config: ContainerCreateBody,
+        networks: &[NetworkAttachment],
+    ) -> Result<String, ClientError> {
+        let Backend::Podman(p) = &self.backend else {
+            return Err(ClientError::UnsupportedPodman("not a Podman project"));
+        };
+        // Submit all endpoints together, never briefly start on a fallback
+        // network or publish a container awaiting a second connect.
+        let mut spec = spec::generate(Default::default(), config)?;
+        spec["netns"] = json!({"nsmode":"bridge"});
+        for network in networks {
+            spec["Networks"][network.name()] = json!({"aliases":network.aliases()});
+        }
         p.create_from_spec(spec, true, &[]).await
     }
 

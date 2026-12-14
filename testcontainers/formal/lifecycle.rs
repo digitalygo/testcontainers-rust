@@ -581,7 +581,109 @@ fn projects(state: Projects, seen: &mut HashSet<Projects>) -> usize {
     edges
 }
 
+// Project attachment projection. Slots 0..2 are private front, back and
+// cache, 3..4 services, 5..6 the pre-existing network and volume.
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug)]
+struct Attachments {
+    checked: u8,
+    pulled: bool,
+    runtime: u8,
+    ledger: u8,
+    closing: bool,
+    visible: bool,
+}
+
+fn attachments(s: Attachments, seen: &mut HashSet<Attachments>) -> usize {
+    const EXTERNAL: u8 = 0b1100000;
+    if !seen.insert(s) {
+        return 0;
+    }
+    assert_eq!(s.runtime & EXTERNAL, EXTERNAL);
+    assert_eq!(s.ledger, s.runtime & !EXTERNAL);
+    assert!(!s.pulled || s.checked >= 2);
+    assert!(s.ledger == 0 || s.pulled);
+    assert!(!s.visible || (!s.closing && s.ledger == 31 && s.checked == 4));
+    let mut edges = 0;
+    let mut step = |next: Attachments| {
+        let removed = s.runtime & !next.runtime;
+        if removed != 0 {
+            assert!(s.closing && removed & !s.ledger == 0);
+            if removed & 7 != 0 {
+                assert_eq!(s.ledger & 24, 0);
+            }
+        }
+        assert!(!s.closing || next.closing && next.runtime & !s.runtime == 0);
+        assert_ne!(s, next);
+        edges += 1 + attachments(next, seen);
+    };
+    if s.closing {
+        let eligible = if s.ledger & 24 != 0 { 24 } else { 7 };
+        for i in 0..5 {
+            let key = bit(i);
+            if s.ledger & eligible & key != 0 {
+                step(Attachments {
+                    runtime: s.runtime ^ key,
+                    ledger: s.ledger ^ key,
+                    ..s
+                });
+            }
+        }
+    } else {
+        // Failed inspection, failed create, cancellation or ordinary down.
+        step(Attachments {
+            closing: true,
+            visible: false,
+            ..s
+        });
+        if s.checked < 2 || (s.ledger == 15 && s.checked < 4) {
+            step(Attachments {
+                checked: s.checked + 1,
+                ..s
+            });
+        } else if !s.pulled {
+            step(Attachments { pulled: true, ..s });
+        } else if s.ledger != 31 {
+            let key = bit(s.ledger.count_ones() as usize);
+            assert!(key != 16 || s.checked == 4);
+            step(Attachments {
+                ledger: s.ledger | key,
+                runtime: s.runtime | key,
+                ..s
+            });
+        } else if !s.visible {
+            step(Attachments { visible: true, ..s });
+        }
+    }
+    assert!(edges > 0 || s.closing && s.ledger == 0);
+    edges
+}
+
 fn main() {
+    let mut resources = HashSet::new();
+    let resource_edges = attachments(
+        Attachments {
+            checked: 0,
+            pulled: false,
+            runtime: 96,
+            ledger: 0,
+            closing: false,
+            visible: false,
+        },
+        &mut resources,
+    );
+    assert!(resources.iter().any(|s| s.visible));
+    for checked in 0..=4 {
+        assert!(resources
+            .iter()
+            .any(|s| s.closing && s.checked == checked && s.ledger == 0));
+    }
+    assert!(resources
+        .iter()
+        .any(|s| s.closing && s.checked == 3 && s.ledger == 15));
+    println!(
+        "attachments: {} states, {resource_edges} edges",
+        resources.len()
+    );
     let mut joint = HashSet::new();
     let project_edges = projects(Projects::default(), &mut joint);
     assert!(joint.iter().any(|s| s.jobs.iter().all(|j| j.visible)));

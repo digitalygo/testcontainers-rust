@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use yaml_rust2::{parser::Parser, scanner::TScalarStyle, Event, Yaml, YamlLoader};
 
 use super::interpolate::{identifier, Interpolation};
-use crate::core::{managed::Managed, ImageReference, ImageSelection, Mount};
+use crate::core::{
+    managed::Managed, AccessMode, ImageReference, ImageSelection, Mount, NetworkAttachment,
+};
 
 pub(super) const MAX_BYTES: usize = 64 * 1024;
 pub(super) const MAX_SCALAR: usize = 4096;
@@ -46,6 +48,7 @@ pub(super) struct Service {
     pub env: Vec<String>,
     pub ports: BTreeMap<u16, u16>,
     pub mounts: Vec<Mount>,
+    pub networks: Vec<NetworkAttachment>,
 }
 
 #[derive(Default)]
@@ -54,7 +57,8 @@ struct Fragment {
     command: Option<Vec<String>>,
     env: BTreeMap<String, String>,
     ports: BTreeMap<u16, u16>,
-    mounts: BTreeMap<String, String>,
+    mounts: BTreeMap<String, (String, AccessMode)>,
+    networks: Vec<String>,
     dependencies: HashSet<String>,
 }
 
@@ -66,6 +70,70 @@ fn logical_name(name: &str) -> Option<String> {
         && name.bytes().all(|b| valid(b) || b == b'-')
         && name != "localhost")
         .then(|| name.to_owned())
+}
+
+#[derive(Default)]
+struct Resource {
+    managed: Managed,
+    external: Option<String>,
+}
+
+fn declarations(entries: &Yaml, resources: &mut BTreeMap<String, Resource>) -> Option<()> {
+    for (key, value) in entries.as_hash()? {
+        let logical = logical_name(key.as_str()?)?;
+        let resource = resources.entry(logical.clone()).or_default();
+        if value.is_null() || value.as_hash()?.is_empty() {
+            continue;
+        }
+        let mut external = false;
+        let mut name = None;
+        for (field, value) in value.as_hash()? {
+            match field.as_str()? {
+                "external" if value.as_bool()? => external = true,
+                "name" => name = Some(value.as_str()?),
+                _ => return None,
+            }
+        }
+        if !external {
+            return None;
+        }
+        let runtime = name.or(resource.external.as_deref()).unwrap_or(&logical);
+        if runtime.len() > 127
+            || !runtime.as_bytes().first()?.is_ascii_alphanumeric()
+            || !runtime
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+            || runtime.contains("..")
+            || matches!(
+                runtime.to_ascii_lowercase().as_str(),
+                "bridge"
+                    | "host"
+                    | "none"
+                    | "default"
+                    | "podman"
+                    | "pod"
+                    | "path"
+                    | "container"
+                    | "private"
+                    | "slirp4netns"
+                    | "pasta"
+                    | "ns"
+                    | "localhost"
+            )
+        {
+            return None;
+        }
+        resource.external = Some(runtime.to_owned());
+    }
+    Some(())
+}
+
+fn distinct(resources: &BTreeMap<String, Resource>) -> bool {
+    let mut names = HashSet::new();
+    resources
+        .values()
+        .filter_map(|r| r.external.as_ref())
+        .all(|n| names.insert(n))
 }
 
 fn image(value: &Yaml) -> Option<String> {
@@ -152,10 +220,28 @@ impl Fragment {
                     }
                     self.dependencies.extend(names);
                 }
+                "networks" => {
+                    let mut seen = HashSet::new();
+                    for entry in value.as_vec()? {
+                        let name = logical_name(entry.as_str()?)?;
+                        if !seen.insert(name.clone()) {
+                            return None;
+                        }
+                        if !self.networks.contains(&name) {
+                            self.networks.push(name);
+                        }
+                    }
+                }
                 "volumes" => {
                     let mut targets = HashSet::new();
                     for entry in strings(value)? {
-                        let (name, path) = entry.split_once(':')?;
+                        let (name, dest) = entry.split_once(':')?;
+                        let (path, mode) = match dest.split_once(':') {
+                            None => (dest, AccessMode::ReadWrite),
+                            Some((path, "rw")) => (path, AccessMode::ReadWrite),
+                            Some((path, "ro")) => (path, AccessMode::ReadOnly),
+                            _ => return None,
+                        };
                         if !path.strip_prefix('/')?.split('/').all(|segment| {
                             !matches!(segment, "" | "." | "..")
                                 && segment
@@ -165,13 +251,17 @@ impl Fragment {
                         {
                             return None;
                         }
-                        self.mounts.insert(path.to_owned(), logical_name(name)?);
+                        self.mounts
+                            .insert(path.to_owned(), (logical_name(name)?, mode));
                     }
                 }
                 _ => return None,
             }
         }
-        (self.mounts.len() <= 64 && self.ports.len() <= 64 && self.dependencies.len() <= 64)
+        (self.networks.len() <= 64
+            && self.mounts.len() <= 64
+            && self.ports.len() <= 64
+            && self.dependencies.len() <= 64)
             .then_some(())
     }
 }
@@ -179,22 +269,15 @@ impl Fragment {
 pub(super) fn parse(files: &[String], vars: &HashMap<String, String>) -> Option<Vec<Service>> {
     let mut interpolation = Interpolation::new(vars)?;
     let mut volumes = BTreeMap::new();
+    let mut networks = BTreeMap::new();
     let mut pending: Vec<(String, Fragment)> = Vec::new();
     for text in files {
         let mut root = document(text)?;
         interpolation.apply(&mut root)?;
         for (key, entries) in root.as_hash()? {
             match key.as_str()? {
-                "volumes" => {
-                    for (key, value) in entries.as_hash()? {
-                        if !value.as_hash()?.is_empty() {
-                            return None;
-                        }
-                        volumes
-                            .entry(logical_name(key.as_str()?)?)
-                            .or_insert_with(Managed::default);
-                    }
-                }
+                "volumes" => declarations(entries, &mut volumes)?,
+                "networks" => declarations(entries, &mut networks)?,
                 "services" => {
                     for (key, spec) in entries.as_hash()? {
                         let name = logical_name(key.as_str()?)?;
@@ -214,6 +297,10 @@ pub(super) fn parse(files: &[String], vars: &HashMap<String, String>) -> Option<
             }
         }
     }
+    if !distinct(&networks) || !distinct(&volumes) {
+        return None;
+    }
+    let mut used_networks = HashSet::new();
     let mut fixed = HashSet::new();
     let mut used = HashSet::new();
     let mut ordered = vec![];
@@ -231,11 +318,34 @@ pub(super) fn parse(files: &[String], vars: &HashMap<String, String>) -> Option<
             return None;
         }
         let mut mounts = vec![];
-        for (target, source) in service.mounts {
-            let mut mount = Mount::managed_volume(target);
-            mount.managed = Some(volumes.get(&source)?.clone());
-            mounts.push(mount);
+        for (target, (source, mode)) in service.mounts {
+            let resource = volumes.get(&source)?;
+            let mount = if let Some(runtime) = &resource.external {
+                Mount::volume_mount(runtime, target)
+            } else {
+                let mut mount = Mount::managed_volume(target);
+                mount.managed = Some(resource.managed.clone());
+                mount
+            };
+            mounts.push(mount.with_access_mode(mode));
             used.insert(source);
+        }
+        let mut selected = service.networks;
+        if selected.is_empty() {
+            selected.push("default".into());
+        }
+        let mut attachments = Vec::new();
+        for key in selected {
+            if key == "default" {
+                networks.entry(key.clone()).or_default();
+            }
+            let resource = networks.get(&key)?;
+            let mut network = NetworkAttachment::new(resource.external.clone().unwrap_or_default());
+            if resource.external.is_none() {
+                network.managed = Some(resource.managed.clone());
+            }
+            attachments.push(network.with_alias(&name));
+            used_networks.insert(key);
         }
         ready.insert(name.clone());
         ordered.push(Service {
@@ -248,8 +358,10 @@ pub(super) fn parse(files: &[String], vars: &HashMap<String, String>) -> Option<
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect(),
             ports: service.ports,
+            networks: attachments,
             mounts,
         });
     }
-    (!ordered.is_empty() && used.len() == volumes.len()).then_some(ordered)
+    (!ordered.is_empty() && used.len() == volumes.len() && used_networks.len() == networks.len())
+        .then_some(ordered)
 }

@@ -106,6 +106,112 @@ volumes: {cache: {}, store: {}}"#
 }
 
 #[test]
+fn external_pins_reject_replacement_and_conflicting_network_ids() {
+    let mut pins = super::Externals::default();
+    for network in [true, false] {
+        let identity = if network {
+            "network-id"
+        } else {
+            "creation-time"
+        };
+        pins.pin(network, "same", identity.into()).unwrap();
+        assert!(pins.pin(network, "same", "changed".into()).is_err());
+        pins.pin(network, "same", identity.into()).unwrap();
+        assert_eq!(
+            pins.pin(network, "other", identity.into()).is_err(),
+            network
+        );
+    }
+}
+
+#[test]
+fn resource_merge_preserves_scope_membership_and_modes() {
+    use crate::core::AccessMode;
+    let files = [
+        r#"services:
+  web: {image: docker.io/library/nginx:alpine, networks: [front], volumes: ['cache:/data:rw']}
+  peer: {image: docker.io/library/alpine:3.23, networks: [front], volumes: ['cache:/shared:ro']}
+  base: {image: docker.io/library/alpine:3.23, networks: []}
+  other: {image: docker.io/library/alpine:3.23}
+networks: {front: {}, back: {external: true, name: '${NET}'}}
+volumes:
+  cache:
+  shared: {external: true}
+"#
+        .into(),
+        r#"services:
+  web: {networks: [front, back], volumes: ['shared:/data:ro']}
+  peer: {networks: [], volumes: ['cache:/shared:rw']}
+networks: {back: {external: true}, default: {}}
+"#
+        .into(),
+    ];
+    let plan = document::parse(&files, &[("NET".into(), "external_1".into())].into()).unwrap();
+    let [web, peer, base, other] = plan.as_slice() else {
+        panic!()
+    };
+    assert_eq!(web.networks.len(), 2);
+    assert_eq!(peer.networks.len(), 1);
+    assert_eq!(web.networks[0].managed, peer.networks[0].managed);
+    assert_ne!(web.networks[0].managed, base.networks[0].managed);
+    assert_eq!(base.networks[0].managed, other.networks[0].managed);
+    assert_eq!(web.networks[1].name(), "external_1");
+    assert!(web.networks.iter().all(|n| n.aliases() == ["web"]));
+    assert_eq!(web.mounts[0].source(), Some("shared"));
+    assert_eq!(web.mounts[0].access_mode(), AccessMode::ReadOnly);
+    assert_eq!(peer.mounts[0].access_mode(), AccessMode::ReadWrite);
+    assert!(peer.mounts[0].managed.is_some());
+}
+
+#[test]
+fn rejects_unsupported_resources_even_in_overwritten_fragments() {
+    let service = "services: {app: {image: docker.io/library/alpine:3.23, networks: [net], volumes: ['data:/data']}}";
+    for spec in [
+        "external: false",
+        "external: 'true'",
+        "external: '${FLAG}'",
+        "external: {name: x}",
+        "external: true, driver: local",
+        "name: global",
+        "driver_opts: {}",
+        "ipam: {}",
+        "external: true, name: '../host'",
+        "external: true, name: host",
+        "external: true, name: default",
+        "external: true, name: ''",
+        "external: true, name: 13",
+    ] {
+        for (kind, key) in [("networks", "net"), ("volumes", "data")] {
+            let files = [format!("{kind}: {{{key}: {{{spec}}}}}"),format!("{service}\nnetworks: {{net: {{external: true}}}}\nvolumes: {{data: {{external: true}}}}")];
+            assert!(
+                document::parse(&files, &[("FLAG".into(), "true".into())].into()).is_none(),
+                "{kind} {spec}"
+            );
+        }
+    }
+    for field in [
+        "networks: [net, net]",
+        "networks: [missing]",
+        "networks: {net: {aliases: [foo]}}",
+        "networks: null",
+        "volumes: ['data:/data:Z']",
+        "volumes: ['data:/data:ro,rw']",
+        "volumes: ['data:/data:ro:rw']",
+        "volumes: ['./data:/data']",
+    ] {
+        let files = [
+            format!("services: {{app: {{{field}}}}}"),
+            format!("{service}\nnetworks: {{net: {{}}}}\nvolumes: {{data: {{}}}}"),
+        ];
+        assert!(
+            document::parse(&files, &HashMap::new()).is_none(),
+            "{field}"
+        );
+    }
+    assert!(parse("services: {app: {image: docker.io/library/alpine:3.23, networks: [a,b]}}\nnetworks: {a: {external: true}, b: {external: true, name: a}}").is_none());
+}
+
+#[test]
 fn rejects_hidden_settings_and_invalid_merged_graphs() {
     let last = "services: {app: {image: docker.io/library/alpine:3.23, command: [ok], environment: {A: ok}, ports: ['80']}}";
     for field in [

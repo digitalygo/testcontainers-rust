@@ -4,6 +4,10 @@ use testcontainers::compose::{AutoComposeOptions, ContainerisedComposeOptions, D
 
 use super::*;
 
+#[path = "resources.rs"]
+mod resource_tests;
+pub(super) use resource_tests::resources;
+
 pub(super) async fn preflight() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("project.yml");

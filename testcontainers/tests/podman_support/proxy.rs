@@ -16,7 +16,10 @@ use super::{socket, API};
 pub struct Trace {
     calls: Mutex<Vec<(String, u16)>>,
     pub pause: Mutex<bool>,
+    pub skip_creates: Mutex<usize>,
     pub paused: Mutex<bool>,
+    #[cfg(feature = "docker-compose")]
+    pub fail_read: Mutex<Option<(String, usize)>>,
 }
 
 impl Trace {
@@ -102,6 +105,26 @@ impl Trace {
         assert!(self.count("/info") > 0);
     }
 
+    #[cfg(feature = "docker-compose")]
+    pub fn check_resources(&self, external: &str) {
+        let calls = self.calls.lock().unwrap();
+        let mut removed = false;
+        for (route, _) in calls.iter() {
+            if route.contains(external) {
+                assert!(route.starts_with("GET "), "{route}");
+            }
+            if route.starts_with(&format!("DELETE {API}/containers/")) {
+                assert!(!removed);
+            }
+            if route.starts_with(&format!("DELETE {API}/networks/"))
+                || route.starts_with(&format!("DELETE {API}/volumes/"))
+            {
+                removed = true;
+            }
+        }
+        assert!(removed);
+    }
+
     fn record(&self, route: String, status: u16) {
         eprintln!("{route} -> {status}");
         self.calls.lock().unwrap().push((route, status));
@@ -115,7 +138,15 @@ impl Trace {
         let request = line(&mut input)?;
         let mut fields = request.split_ascii_whitespace();
         let method = fields.next().unwrap_or_default();
-        let path = fields.next().unwrap_or_default().split('?').next().unwrap();
+        let target = fields.next().unwrap_or_default();
+        let path = target.split('?').next().unwrap();
+        if method == "DELETE"
+            && (path.contains("/networks/") || path.contains("/volumes/"))
+            && target != path
+        {
+            self.record("rejected".into(), 403);
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
         if !path.starts_with(&format!("{API}/"))
             || path.to_ascii_lowercase().replace("%2e", ".").contains("..")
             || !matches!(method, "GET" | "HEAD" | "POST" | "PUT" | "DELETE")
@@ -149,6 +180,21 @@ impl Trace {
                 _ => {}
             }
             headers.extend_from_slice(header.as_bytes());
+        }
+        #[cfg(feature = "docker-compose")]
+        if self
+            .fail_read
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(suffix, prior)| {
+                method == "GET" && path.ends_with(suffix) && self.count(suffix) == *prior
+            })
+        {
+            self.record(route, 404);
+            return client.write_all(
+                b"HTTP/1.1 404 Missing\r\nConnection: close\r\nContent-Length: 2\r\n\r\n{}",
+            );
         }
         if let Some(reply) = reply {
             self.record(route, 200);
@@ -187,7 +233,11 @@ impl Trace {
             .and_then(|s| s.parse().ok())
             .ok_or(io::ErrorKind::InvalidData)?;
         self.record(route, status);
-        if path.ends_with("/containers/create") && status == 201 && *self.pause.lock().unwrap() {
+        if path.ends_with("/containers/create")
+            && status == 201
+            && *self.pause.lock().unwrap()
+            && self.count("/containers/create") > *self.skip_creates.lock().unwrap()
+        {
             *self.paused.lock().unwrap() = true;
             while *self.pause.lock().unwrap() {
                 thread::sleep(Duration::from_millis(10));

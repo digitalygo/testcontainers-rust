@@ -13,7 +13,7 @@ use tokio::{
 };
 
 use super::*;
-use crate::core::{client::ClientError, network::NetworkAttachments, NetworkAttachment};
+use crate::core::client::ClientError;
 
 pub(super) fn unsupported() -> ComposeError {
     ClientError::UnsupportedPodman("Compose requires matching file lists, remove mode, default volume removal, no build/pull/image removal or project directory").into()
@@ -127,6 +127,13 @@ pub(super) async fn up(stack: &mut DockerCompose, paths: &[PathBuf]) -> Result<P
             client: Some(&client),
             receipt: &mut stack.native_cleanup,
         };
+        let mut external = Externals::default();
+        for service in &plan {
+            external
+                .check(&client, service)
+                .await
+                .map_err(|_| failure("invalid or missing external Compose resource"))?;
+        }
         let mut images = HashMap::new();
         let mut health_checks = std::collections::HashSet::new();
         for service in &mut plan {
@@ -145,10 +152,9 @@ pub(super) async fn up(stack: &mut DockerCompose, paths: &[PathBuf]) -> Result<P
             service.image.clone_from(id);
         }
         let mut services = HashMap::new();
-        let network = NetworkAttachment::managed();
         for service in plan {
             let name = service.name.clone();
-            let raw = start(&client, service, network.clone().with_alias(&name))
+            let raw = start(&client, service, &mut external)
                 .await
                 .map_err(|_| failure("native Compose service creation or start failed"))?;
             services.insert(name, raw);
@@ -196,22 +202,80 @@ fn healthy(report: Option<Option<HealthStatusEnum>>, required: bool) -> Result<b
     }
 }
 
+#[derive(Default)]
+struct Externals {
+    networks: HashMap<String, String>,
+    volumes: HashMap<String, String>,
+}
+
+impl Externals {
+    async fn check(
+        &mut self,
+        client: &Client,
+        service: &document::Service,
+    ) -> std::result::Result<(), ClientError> {
+        let networks = service
+            .networks
+            .iter()
+            .filter(|n| n.managed.is_none())
+            .map(|n| (true, n.name()));
+        let volumes = service
+            .mounts
+            .iter()
+            .filter_map(|m| m.source().map(|name| (false, name)));
+        for (network, name) in networks.chain(volumes) {
+            let identity = client.project_external(name, network).await?;
+            self.pin(network, name, identity)?;
+        }
+        Ok(())
+    }
+
+    fn pin(
+        &mut self,
+        network: bool,
+        name: &str,
+        identity: String,
+    ) -> std::result::Result<(), ClientError> {
+        let pins = if network {
+            &mut self.networks
+        } else {
+            &mut self.volumes
+        };
+        if let Some(previous) = pins.get(name) {
+            if *previous != identity {
+                return Err(ClientError::UnsupportedPodman(
+                    "external Compose resource changed",
+                ));
+            }
+        } else {
+            if network && pins.values().any(|id| *id == identity) {
+                return Err(ClientError::UnsupportedPodman(
+                    "ambiguous external Compose network",
+                ));
+            }
+            pins.insert(name.to_owned(), identity);
+        }
+        Ok(())
+    }
+}
+
 async fn start(
     client: &Arc<Client>,
-    service: document::Service,
-    network: NetworkAttachment,
+    mut service: document::Service,
+    external: &mut Externals,
 ) -> std::result::Result<RawContainer, ClientError> {
-    let mut networks = NetworkAttachments::default();
-    networks.add(network);
-    client
-        .prepare_podman_networks(networks.as_mut_slice())
-        .await?;
-    let (mounts, explicit) = client
+    // Never pass external names to the generic runner's ensure paths.
+    for network in &mut service.networks {
+        if network.managed.is_some() {
+            client
+                .prepare_podman_networks(std::slice::from_mut(network))
+                .await?;
+        }
+    }
+    let (mounts, _) = client
         .prepare_podman_mounts(service.mounts.iter().collect())
         .await?;
-    if !explicit.is_empty() {
-        return Err(ClientError::UnsupportedPodman("external Compose volumes"));
-    }
+    external.check(client, &service).await?;
     let bindings: HashMap<_, _> = service
         .ports
         .into_iter()
@@ -225,12 +289,11 @@ async fn start(
             )
         })
         .collect();
-    let mut config = ContainerCreateBody {
+    let config = ContainerCreateBody {
         image: Some(service.image),
         cmd: service.command,
         env: Some(service.env),
         exposed_ports: Some(bindings.keys().cloned().collect()),
-        networking_config: networks.endpoint_config(networks.first_name()),
         host_config: Some(HostConfig {
             mounts: Some(mounts),
             port_bindings: Some(bindings),
@@ -239,8 +302,9 @@ async fn start(
         }),
         ..Default::default()
     };
-    networks.configure_network_mode(&mut config);
-    let id = client.create_project_service(config).await?;
+    let id = client
+        .create_project_service(config, &service.networks)
+        .await?;
     client.start_container(&id).await?;
     Ok(RawContainer::new(id, client.clone()))
 }

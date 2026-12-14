@@ -203,6 +203,80 @@ fn script(replies: Vec<(String, u16, Value)>) -> (Podman, tokio::task::JoinHandl
     )
 }
 
+#[cfg(feature = "docker-compose")]
+#[tokio::test]
+async fn compose_external_inspect_requires_exact_local_identity() {
+    let network = json!({"name":"shared", "driver":"bridge", "dns_enabled":true,"internal":false,"id":"a".repeat(64)});
+    let volume = json!({"Name":"shared", "Driver":"local", "Scope":"local","Options":{},"Labels":{},"Mountpoint":"/data","CreatedAt":"2026-01-01T00:00:00.123456789Z"});
+    for (is_network, valid, corruptions) in [
+        (
+            true,
+            network,
+            vec![
+                ("name", json!("other")),
+                ("driver", json!("macvlan")),
+                ("id", json!("abc")),
+                ("internal", json!(true)),
+                ("dns_enabled", json!(false)),
+                ("options", json!({"mtu":"1500"})),
+                (
+                    "routes",
+                    json!([{"destination":"10.21.0.0/24","gateway":"10.19.12.250"}]),
+                ),
+                ("routes", json!({})),
+                ("routes", json!([null])),
+                ("labels", json!({(LABEL):"sibling"})),
+            ],
+        ),
+        (
+            false,
+            volume,
+            vec![
+                ("Name", json!("other")),
+                ("Driver", json!("plugin")),
+                ("Anonymous", json!(true)),
+                ("CreatedAt", json!("wrong")),
+                ("Scope", json!("global")),
+                ("Options", json!({"device":"/"})),
+                ("Labels", json!({(LABEL):"sibling"})),
+            ],
+        ),
+    ] {
+        let collection = if is_network { "networks" } else { "volumes" };
+        let route = format!("GET /v5.4.2/libpod/{collection}/shared/json ");
+        let mut replies = vec![(route.clone(), 200, valid.clone())];
+        if is_network {
+            for routes in [json!(null), json!([])] {
+                let mut item = valid.clone();
+                item["routes"] = routes;
+                replies.push((route.clone(), 200, item));
+            }
+        }
+        let accepted = replies.len();
+        replies.extend([
+            (route.clone(), 201, valid.clone()),
+            (route.clone(), 200, json!([valid, valid])),
+            (route.clone(), 404, json!({})),
+        ]);
+        for (field, value) in corruptions {
+            let mut item = valid.clone();
+            item[field] = value;
+            replies.push((route.clone(), 200, item));
+        }
+        let count = replies.len();
+        let (p, server) = script(replies);
+        let client = Client {
+            config: env::Config::podman().unwrap(),
+            backend: Backend::Podman(p),
+        };
+        for n in 0..count {
+            let result = client.project_external("shared", is_network).await;
+            assert_eq!(result.is_ok(), n < accepted, "{collection} {n}: {result:?}");
+        }
+        server.await.unwrap();
+    }
+}
+
 #[tokio::test]
 async fn cloned_attachments_reject_unresolved_or_foreign_session_before_creation() {
     use crate::{

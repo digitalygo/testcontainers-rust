@@ -45,6 +45,9 @@ impl<'a> Interpolation<'a> {
                     self.apply(value)?;
                 }
             }
+            // Only resource declarations admit these types. Keep their YAML
+            // type so a quoted or interpolated string cannot select external.
+            Yaml::Boolean(true) | Yaml::Null => self.remaining = self.remaining.checked_sub(4)?,
             Yaml::String(text) => {
                 if text.contains('$') {
                     let mut output = String::new();

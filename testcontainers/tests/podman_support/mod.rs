@@ -291,7 +291,10 @@ impl Host {
         let name = &self.scope;
         let labels = json!({(LABEL): name});
         for (kind, body) in [
-            ("networks", json!({"name":name,"labels":labels})),
+            (
+                "networks",
+                json!({"name":name,"labels":labels,"driver":"bridge","dns_enabled":true}),
+            ),
             ("volumes", json!({"Name":name,"Labels":labels})),
         ] {
             assert!(self.inspect(kind, name).is_none());
