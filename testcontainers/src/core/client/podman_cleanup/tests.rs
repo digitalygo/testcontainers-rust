@@ -46,6 +46,10 @@ impl Drop for Recorder {
 
 impl Recorder {
     async fn connect() -> (Self, Session) {
+        Self::open(false).await
+    }
+
+    async fn open(project: bool) -> (Self, Session) {
         let mut nonce = [0; 8];
         File::open("/dev/urandom")
             .unwrap()
@@ -56,7 +60,9 @@ impl Recorder {
         let listener = UnixListener::bind(&path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let api = super::super::podman::transport::Transport::new(path.clone()).unwrap();
-        let session = Session::spawn(&api.socket, &api.pin).await.unwrap();
+        let session = Session::launch_session(&api.socket, &api.pin, project)
+            .await
+            .unwrap();
         (Self(listener, path), session)
     }
 
@@ -109,6 +115,59 @@ fn respond(mut stream: UnixStream, code: u16, body: &str) {
 }
 
 mod allocations;
+
+#[cfg(feature = "docker-compose")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn project_close_requires_readback_and_rejects_lost_ownership() {
+    for foreign in [false, true] {
+        let (api, session) = Recorder::open(true).await;
+        let token = session.label().to_owned();
+        let spec = format!(r#"{{"labels":{{"{LABEL}":"{token}"}}}}"#);
+        let session = Arc::new(session);
+        let pending = tokio::spawn({
+            let session = session.clone();
+            async move { session.create(Kind::Container, spec.into_bytes()).await }
+        });
+        let post = api.expect("POST", "containers/create");
+        pending.abort();
+        assert!(pending.await.unwrap_err().is_cancelled());
+        let mut closing = session.begin_close().unwrap();
+        assert!(session.begin_close().is_err());
+        assert!(session.create(Kind::Container, vec![]).await.is_err());
+        let id = "a".repeat(64);
+        respond(post, 201, &format!(r#"{{"Id":"{id}"}}"#));
+        let inspect = || api.expect("GET", &format!("containers/{id}/json"));
+        let owner = if foreign { "other" } else { &token };
+        respond(
+            inspect(),
+            200,
+            &format!(r#"{{"Id":"{id}","Config":{{"Labels":{{"{LABEL}":"{owner}"}}}}}}"#),
+        );
+        if !foreign {
+            respond(
+                api.expect("DELETE", &format!("containers/{id}?force=true&timeout=1")),
+                200,
+                "[]",
+            );
+            respond(inspect(), 500, "{}");
+            let confirm = inspect();
+            assert!(matches!(
+                closing.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ));
+            respond(confirm, 404, "{}");
+        }
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), closing)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err(),
+            foreign
+        );
+        assert!(session.create(Kind::Container, vec![]).await.is_err());
+    }
+}
 
 #[tokio::test]
 async fn replaced_socket_never_receives_managed_create() {

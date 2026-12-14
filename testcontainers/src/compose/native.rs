@@ -1,0 +1,247 @@
+//! One project, one private Libpod client. No label discovery or shared runner cache.
+mod document;
+#[cfg(test)]
+mod tests;
+
+use std::{io, time::Duration};
+
+use bollard::models::{ContainerCreateBody, HealthStatusEnum, HostConfig, PortBinding};
+use tokio::{
+    io::AsyncReadExt,
+    time::{sleep, timeout},
+};
+
+use super::*;
+use crate::core::{client::ClientError, network::NetworkAttachments, NetworkAttachment};
+
+pub(super) fn unsupported() -> ComposeError {
+    ClientError::UnsupportedPodman("Compose requires one matching file, remove mode, default volume removal, no build/pull/image removal, project directory or interpolation environment").into()
+}
+
+fn failure(stage: &'static str) -> ComposeError {
+    ClientError::Podman(io::Error::other(stage)).into()
+}
+
+pub(super) fn project(
+    local: LocalComposeOptions,
+    containerised: ContainerisedComposeOptions,
+) -> Result<DockerCompose> {
+    if local.compose_files.len() != 1
+        || containerised.compose_files.len() != 1
+        || local.compose_files[0].as_os_str() != containerised.compose_files[0].as_os_str()
+        || containerised.project_directory.is_some()
+    {
+        return Err(unsupported());
+    }
+    Ok(DockerCompose::new(Arc::new(client::ComposeClient::Native(
+        local.compose_files[0].clone(),
+    ))))
+}
+
+async fn read_plan(path: &Path) -> Result<Vec<document::Service>> {
+    // O_NONBLOCK prevents a FIFO from wedging the filesystem worker before fstat.
+    let invalid = || failure("invalid or unsupported native Compose document or file");
+    let file = tokio::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+        .open(path)
+        .await
+        .map_err(|_| invalid())?;
+    if !file.metadata().await.map_err(|_| invalid())?.is_file() {
+        return Err(invalid());
+    }
+    let mut text = String::new();
+    file.take(document::MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)
+        .await
+        .map_err(|_| invalid())?;
+    document::parse(&text).ok_or_else(invalid)
+}
+
+type Project = (Arc<Client>, HashMap<String, RawContainer>);
+
+pub(super) type Completion = io::Result<tokio::sync::oneshot::Receiver<io::Result<()>>>;
+
+// On error or cancellation start cleanup immediately. Keep only the receipt so
+// a later explicit down can still observe failure or wait for actual removal.
+struct Startup<'a> {
+    client: Option<&'a Client>,
+    receipt: &'a mut Option<Completion>,
+}
+
+impl Drop for Startup<'_> {
+    fn drop(&mut self) {
+        if let Some(client) = self.client {
+            *self.receipt = Some(client.close_project());
+        }
+    }
+}
+
+pub(super) async fn up(stack: &mut DockerCompose, path: &Path) -> Result<Project> {
+    if stack.docker_client.is_some() || stack.native_cleanup.is_some() {
+        return Err(failure("native Compose project already started or closing"));
+    }
+    if stack.build
+        || stack.pull
+        || stack.remove_images
+        || !stack.remove_volumes
+        || !stack.env_vars.is_empty()
+    {
+        return Err(unsupported());
+    }
+    let deadline = Duration::from_secs(60);
+    for wait in stack.wait_strategies.values() {
+        if matches!(wait, WaitFor::Exit(_) if stack.wait)
+            || matches!(wait, WaitFor::Duration { length } if *length >= deadline)
+        {
+            return Err(failure(
+                "native Compose wait conflicts with running state or startup timeout",
+            ));
+        }
+    }
+    timeout(deadline, async {
+        let mut plan = read_plan(path).await?;
+        if stack
+            .wait_strategies
+            .keys()
+            .any(|key| !plan.iter().any(|service| service.name == *key))
+        {
+            return Err(failure("native Compose wait references an unknown service"));
+        }
+        // Keep all ownership local until the last wait succeeds. Dropping this
+        // future closes the private queue; the sequencer settles accepted creates.
+        let client = Client::podman_project().await.map_err(|_| {
+            failure(
+                "native Compose requires a verified rootless Podman 5.4.2 socket and remove mode",
+            )
+        })?;
+        let mut startup = Startup {
+            client: Some(&client),
+            receipt: &mut stack.native_cleanup,
+        };
+        let mut images = HashMap::new();
+        let mut health_checks = std::collections::HashSet::new();
+        for service in &mut plan {
+            if !images.contains_key(&service.image) {
+                let resolved = client.project_image(&service.image).await.map_err(|_| {
+                    failure(
+                        "native Compose image unavailable, invalid or declares unsupported volumes",
+                    )
+                })?;
+                images.insert(service.image.clone(), resolved);
+            }
+            let (id, health) = &images[&service.image];
+            if *health {
+                health_checks.insert(service.name.clone());
+            }
+            service.image.clone_from(id);
+        }
+        let mut services = HashMap::new();
+        let network = NetworkAttachment::managed();
+        for service in plan {
+            let name = service.name.clone();
+            let raw = start(&client, service, network.clone().with_alias(&name))
+                .await
+                .map_err(|_| failure("native Compose service creation or start failed"))?;
+            services.insert(name, raw);
+        }
+        for (name, wait) in &stack.wait_strategies {
+            wait.clone()
+                .wait_until_ready(&client, &services[name])
+                .await
+                .map_err(|_| failure("native Compose service wait failed"))?;
+        }
+        if stack.wait {
+            loop {
+                let mut ready = true;
+                for (name, service) in &services {
+                    let state = client
+                        .inspect(service.id())
+                        .await
+                        .ok()
+                        .and_then(|i| i.state)
+                        .filter(|s| s.running == Some(true))
+                        .ok_or_else(|| failure("native Compose service not running"))?;
+                    ready &= healthy(state.health.map(|h| h.status), health_checks.contains(name))?;
+                }
+                if ready {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+        }
+        startup.client = None;
+        drop(startup);
+        Ok((client, services))
+    })
+    .await
+    .map_err(|_| failure("native Compose startup timed out"))?
+}
+
+fn healthy(report: Option<Option<HealthStatusEnum>>, required: bool) -> Result<bool> {
+    match report {
+        None | Some(Some(HealthStatusEnum::NONE)) if !required => Ok(true),
+        Some(Some(HealthStatusEnum::HEALTHY)) => Ok(true),
+        Some(Some(HealthStatusEnum::STARTING)) => Ok(false),
+        _ => Err(failure("native Compose service health check failed")),
+    }
+}
+
+async fn start(
+    client: &Arc<Client>,
+    service: document::Service,
+    network: NetworkAttachment,
+) -> std::result::Result<RawContainer, ClientError> {
+    let mut networks = NetworkAttachments::default();
+    networks.add(network);
+    client
+        .prepare_podman_networks(networks.as_mut_slice())
+        .await?;
+    let (mounts, explicit) = client
+        .prepare_podman_mounts(service.mounts.iter().collect())
+        .await?;
+    if !explicit.is_empty() {
+        return Err(ClientError::UnsupportedPodman("external Compose volumes"));
+    }
+    let bindings: HashMap<_, _> = service
+        .ports
+        .into_iter()
+        .map(|(target, host)| {
+            (
+                format!("{target}/tcp"),
+                Some(vec![PortBinding {
+                    host_ip: Some("127.0.0.1".into()),
+                    host_port: Some(host.to_string()),
+                }]),
+            )
+        })
+        .collect();
+    let mut config = ContainerCreateBody {
+        image: Some(service.image),
+        cmd: service.command,
+        env: Some(service.env),
+        exposed_ports: Some(bindings.keys().cloned().collect()),
+        networking_config: networks.endpoint_config(networks.first_name()),
+        host_config: Some(HostConfig {
+            mounts: Some(mounts),
+            port_bindings: Some(bindings),
+            publish_all_ports: Some(false),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    networks.configure_network_mode(&mut config);
+    let id = client.create_project_service(config).await?;
+    client.start_container(&id).await?;
+    Ok(RawContainer::new(id, client.clone()))
+}
+
+pub(super) async fn down(receipt: Completion) -> Result<()> {
+    let incomplete = |_| failure("native Compose cleanup incomplete");
+    let completion = receipt.map_err(incomplete)?;
+    timeout(Duration::from_secs(75), completion)
+        .await
+        .map_err(|_| failure("native Compose cleanup timed out"))?
+        .map_err(|_| failure("native Compose cleanup helper disconnected"))?
+        .map_err(incomplete)
+}

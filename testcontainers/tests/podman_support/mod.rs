@@ -163,7 +163,7 @@ impl Host {
         }
     }
 
-    fn listed(&self, kind: &str, label: &str, value: &str) -> Vec<Value> {
+    pub(super) fn listed(&self, kind: &str, label: &str, value: &str) -> Vec<Value> {
         let all = if kind == "containers" {
             "all=true&"
         } else {
@@ -191,8 +191,12 @@ impl Host {
 
     pub fn identity(&self, id: &str, running: bool) -> Identity {
         let c = self.inspect("containers", id).unwrap();
-        assert_eq!(c["Id"], id);
         assert_eq!(c["Config"]["Labels"][LABEL], self.scope);
+        self.session_identity(id, running, &c)
+    }
+
+    pub(super) fn session_identity(&self, id: &str, running: bool, c: &Value) -> Identity {
+        assert_eq!(c["Id"], id);
         assert_eq!(c["State"]["Running"], running);
         let session = c["Config"]["Labels"][SESSION].as_str().unwrap();
         assert_eq!(session.len(), 64);

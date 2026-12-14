@@ -21,9 +21,15 @@ use tokio::sync::{mpsc, oneshot};
 type Reply = io::Result<(u16, Vec<u8>)>;
 struct Create(Kind, Vec<u8>, oneshot::Sender<Reply>);
 
+struct Queue {
+    commands: mpsc::Sender<Create>,
+    #[cfg(feature = "docker-compose")]
+    completion: oneshot::Receiver<io::Result<()>>,
+}
+
 pub(crate) struct Session {
     token: String,
-    commands: mpsc::Sender<Create>,
+    queue: std::sync::Mutex<Option<Queue>>,
 }
 
 impl fmt::Debug for Session {
@@ -58,17 +64,27 @@ fn disconnected(_: impl fmt::Display) -> io::Error {
 
 impl Session {
     pub(crate) async fn spawn(socket: &Endpoint, pin: &File) -> io::Result<Self> {
+        Self::launch_session(socket, pin, false).await
+    }
+
+    pub(super) async fn launch_session(
+        socket: &Endpoint,
+        pin: &File,
+        project: bool,
+    ) -> io::Result<Self> {
         socket.verify()?;
         let socket = socket.clone();
         let pin = pin.try_clone()?;
         let (commands, mut queue) = mpsc::channel::<Create>(1);
+        #[cfg(feature = "docker-compose")]
+        let (finished, completion) = oneshot::channel();
         let (ready, handshake) = oneshot::channel();
         // This thread owns the only parent endpoint and reaps exactly its child,
         // independent of the lifetime of the Tokio runtime that created it.
         thread::Builder::new()
             .name("podman-cleanup".into())
             .spawn(move || {
-                let (mut child, control) = match launch(&socket, pin) {
+                let (mut child, control) = match launch(&socket, pin, project) {
                     Ok(pair) => pair,
                     Err(error) => {
                         let _ = ready.send(Err(error));
@@ -94,10 +110,37 @@ impl Session {
                     }
                 }
                 drop(control);
-                let _ = child.wait();
+                let _status = child.wait();
+                #[cfg(feature = "docker-compose")]
+                let _ = finished.send(_status.and_then(|status| {
+                    if status.success() {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("Podman project cleanup incomplete"))
+                    }
+                }));
             })?;
         let token = handshake.await.map_err(disconnected)??;
-        Ok(Self { token, commands })
+        Ok(Self {
+            token,
+            queue: std::sync::Mutex::new(Some(Queue {
+                commands,
+                #[cfg(feature = "docker-compose")]
+                completion,
+            })),
+        })
+    }
+
+    #[cfg(feature = "docker-compose")]
+    pub(super) fn begin_close(&self) -> io::Result<oneshot::Receiver<io::Result<()>>> {
+        // Synchronous so Drop can close even if an ExecResult retains the client.
+        let queue = self
+            .queue
+            .lock()
+            .map_err(disconnected)?
+            .take()
+            .ok_or_else(|| disconnected("closed"))?;
+        Ok(queue.completion)
     }
 
     pub(crate) fn label(&self) -> &str {
@@ -109,10 +152,24 @@ impl Session {
             return Err(io::Error::other("Podman create request too large"));
         }
         let (result, response) = oneshot::channel();
-        self.commands
-            .send(Create(kind, body, result))
-            .await
-            .map_err(disconnected)?;
+        // Reserve capacity without the lock, then serialize acceptance with close.
+        // Never hold a sender while awaiting a reply or the helper cannot see EOF.
+        {
+            let commands = self
+                .queue
+                .lock()
+                .map_err(disconnected)?
+                .as_ref()
+                .ok_or_else(|| disconnected("closed"))?
+                .commands
+                .clone();
+            let permit = commands.reserve().await.map_err(disconnected)?;
+            let queue = self.queue.lock().map_err(disconnected)?;
+            if queue.is_none() {
+                return Err(disconnected("closed"));
+            }
+            permit.send(Create(kind, body, result));
+        }
         let (code, body) = response.await.map_err(disconnected)??;
         if code == 0 {
             return Err(io::Error::other(format!(
@@ -138,7 +195,11 @@ fn spawn_with_retry<T>(mut spawn: impl FnMut() -> io::Result<T>) -> io::Result<T
     spawn()
 }
 
-fn launch(socket: &Endpoint, pin: File) -> io::Result<(std::process::Child, UnixStream)> {
+fn launch(
+    socket: &Endpoint,
+    pin: File,
+    project: bool,
+) -> io::Result<(std::process::Child, UnixStream)> {
     let image = executable()?;
     let (parent, child) = UnixStream::pair()?;
     parent.set_read_timeout(Some(Duration::from_secs(75)))?;
@@ -154,6 +215,9 @@ fn launch(socket: &Endpoint, pin: File) -> io::Result<(std::process::Child, Unix
         // FD 2 is intentionally not writable. Transfer only the O_PATH pin
         // for the peer authenticated by /info, not a connected service FD.
         .stderr(Stdio::from(pin));
+    if project {
+        command.arg("project");
+    }
     let child = spawn_with_retry(|| command.spawn())?;
     Ok((child, parent))
 }

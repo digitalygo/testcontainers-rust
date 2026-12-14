@@ -85,15 +85,19 @@ fn variable(name: &str) -> io::Result<Option<String>> {
         .transpose()
 }
 
-pub(super) async fn client() -> Result<Arc<Client>, ClientError> {
-    static CACHE: Mutex<Weak<Client>> = Mutex::const_new(Weak::new());
+fn endpoint() -> io::Result<PathBuf> {
     let host = variable("CONTAINER_HOST")?;
     let runtime = if host.is_none() {
         variable("XDG_RUNTIME_DIR")?
     } else {
         None
     };
-    let path = socket_path(host.as_deref(), runtime.as_deref())?;
+    socket_path(host.as_deref(), runtime.as_deref())
+}
+
+pub(super) async fn client() -> Result<Arc<Client>, ClientError> {
+    static CACHE: Mutex<Weak<Client>> = Mutex::const_new(Weak::new());
+    let path = endpoint()?;
     let config = env::Config::podman()?;
     let mut cache = CACHE.lock().await;
     if let Some(client) = cache.upgrade() {
@@ -104,18 +108,99 @@ pub(super) async fn client() -> Result<Arc<Client>, ClientError> {
             return Ok(client);
         }
     }
+    let client = connect(path, config, false).await?;
+    *cache = Arc::downgrade(&client);
+    Ok(client)
+}
+
+async fn connect(
+    path: PathBuf,
+    config: env::Config,
+    project: bool,
+) -> Result<Arc<Client>, ClientError> {
     let api = Transport::new(path)?;
     validate_info(&api.get("/info").await?)?;
-    let client = Arc::new(Client {
+    let session = if project {
+        OnceCell::new_with(Some(
+            Session::launch_session(&api.socket, &api.pin, true).await?,
+        ))
+    } else {
+        OnceCell::new()
+    };
+    Ok(Arc::new(Client {
         config,
         backend: Backend::Podman(Podman {
             api,
-            session: OnceCell::new(),
+            session,
             allocation: Mutex::new(()),
         }),
-    });
-    *cache = Arc::downgrade(&client);
-    Ok(client)
+    }))
+}
+
+#[cfg(feature = "docker-compose")]
+impl Client {
+    pub(crate) async fn podman_project() -> Result<Arc<Self>, ClientError> {
+        super::require_managed_podman(false)?;
+        let config = env::Config::podman()?;
+        if config.command() != env::Command::Remove {
+            return Err(ClientError::UnsupportedPodman(
+                "Compose requires remove mode",
+            ));
+        }
+        connect(endpoint()?, config, true).await
+    }
+
+    // Pin the inspected image before allocating attachments. Libpod can create
+    // anonymous volumes for image VOLUME declarations outside our ledger.
+    pub(crate) async fn project_image(&self, image: &str) -> Result<(String, bool), ClientError> {
+        let Backend::Podman(p) = &self.backend else {
+            return Err(ClientError::UnsupportedPodman("not a Podman project"));
+        };
+        if !p.image_exists(image).await? {
+            p.pull(image, None).await?;
+        }
+        let metadata = p.image_metadata(image).await?;
+        Ok(project_image_config(&metadata)?)
+    }
+
+    pub(crate) async fn create_project_service(
+        &self,
+        config: ContainerCreateBody,
+    ) -> Result<String, ClientError> {
+        let Backend::Podman(p) = &self.backend else {
+            return Err(ClientError::UnsupportedPodman("not a Podman project"));
+        };
+        let spec = spec::generate(Default::default(), config)?;
+        p.create_from_spec(spec, true, &[]).await
+    }
+
+    pub(crate) fn close_project(
+        &self,
+    ) -> io::Result<tokio::sync::oneshot::Receiver<io::Result<()>>> {
+        if let Backend::Podman(p) = &self.backend {
+            if let Some(session) = p.session.get() {
+                return session.begin_close();
+            }
+        }
+        Err(io::Error::other("missing project session"))
+    }
+}
+
+#[cfg(feature = "docker-compose")]
+fn project_image_config(metadata: &Value) -> io::Result<(String, bool)> {
+    let config = &metadata["Config"];
+    if !config.is_object()
+        || !(config["Volumes"].is_null()
+            || config["Volumes"].as_object().is_some_and(|v| v.is_empty()))
+    {
+        return Err(io::Error::other(
+            "native Compose does not support image volumes",
+        ));
+    }
+    let health = [&metadata["Healthcheck"], &config["Healthcheck"]]
+        .iter()
+        .any(|h| !h.is_null() && h["Test"][0] != "NONE");
+    Ok((id(metadata)?.to_owned(), health))
 }
 
 fn id(value: &Value) -> io::Result<&str> {
@@ -305,6 +390,15 @@ impl Podman {
             spec::include_image_ports(&mut config, &metadata)?;
         }
         let spec = spec::generate(options, config)?;
+        self.create_from_spec(spec, managed, explicit_volumes).await
+    }
+
+    async fn create_from_spec(
+        &self,
+        spec: Value,
+        managed: bool,
+        explicit_volumes: &[String],
+    ) -> Result<String, ClientError> {
         // Caller-owned volumes persist, so defer creation until image and spec checks pass.
         for name in explicit_volumes {
             self.ensure(Kind::Volume, name).await?;

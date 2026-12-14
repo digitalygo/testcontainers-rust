@@ -2,6 +2,9 @@
 //! Requires a user-owned rootless Podman 5.4.2 socket and cached nginx:alpine and alpine:3.23.
 #![cfg(target_os = "linux")]
 
+#[cfg(feature = "docker-compose")]
+#[path = "podman_support/compose.rs"]
+mod native_compose;
 mod podman_support;
 
 use std::{
@@ -594,14 +597,8 @@ fn fixture() -> anyhow::Result<()> {
                     assert!(err.to_string().to_lowercase().contains("podman"), "{err}");
                     #[cfg(feature = "docker-compose")]
                     {
-                        use testcontainers::compose::{AutoComposeOptions, DockerCompose};
-                        let err = DockerCompose::with_auto_client(AutoComposeOptions::new(&[
-                            "unused.yml",
-                        ]))
-                        .await
-                        .map(|_| ())
-                        .expect_err("Compose must not start a Docker client");
-                        assert!(err.to_string().to_lowercase().contains("podman"), "{err}");
+                        use testcontainers::compose::DockerCompose;
+                        native_compose::preflight().await?;
                         let err = DockerCompose::with_containerised_client(&["unused.yml"])
                             .await
                             .map(|_| ())
@@ -635,6 +632,10 @@ fn fixture() -> anyhow::Result<()> {
                             "{error}"
                         );
                     }
+                }
+                #[cfg(feature = "docker-compose")]
+                "compose" | "compose-cancel" | "compose-fail" | "compose-health" => {
+                    native_compose::run(&dir, &mode).await?
                 }
                 "http" => http(&name, &dir).await?,
                 "build" => build(&name).await?,

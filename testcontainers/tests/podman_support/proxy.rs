@@ -53,6 +53,25 @@ impl Trace {
             .count()
     }
 
+    #[cfg(feature = "docker-compose")]
+    pub fn started_or_deleted_containers(&self) -> std::collections::BTreeSet<String> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(route, _)| {
+                let id = route
+                    .strip_prefix(&format!("DELETE {API}/containers/"))
+                    .or_else(|| {
+                        route
+                            .strip_prefix(&format!("POST {API}/containers/"))?
+                            .strip_suffix("/start")
+                    })?;
+                (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_owned())
+            })
+            .collect()
+    }
+
     pub fn named_paths(&self) -> Vec<String> {
         let mut paths = Vec::new();
         for (route, _) in self.calls.lock().unwrap().iter() {

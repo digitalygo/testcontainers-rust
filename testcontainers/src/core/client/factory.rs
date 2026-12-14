@@ -7,7 +7,7 @@ use crate::core::{
     env::ConfigurationError,
 };
 
-fn podman_selected() -> Result<bool, ClientError> {
+pub(crate) fn podman_selected() -> Result<bool, ClientError> {
     match std::env::var("TESTCONTAINERS_PROVIDER") {
         Err(std::env::VarError::NotPresent) => Ok(false),
         Ok(value) if value == "docker" => Ok(false),

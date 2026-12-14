@@ -349,7 +349,170 @@ fn allocate(s: Allocation, seen: &mut HashSet<Allocation>, edges: &mut usize) {
     assert_eq!(!progress, s.phase == [Done; 2]);
 }
 
+// Both projects have the same diagnostic name. Only the authenticated session
+// selects slots in the shared runtime: network, volume, web and peer.
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug, Default)]
+struct Project {
+    submitted: bool,
+    ledger: u8,
+    waits: u8,
+    visible: bool,
+    closing: bool,
+    explicit: bool,
+    transient: bool,
+    unconfirmed: bool,
+    done: bool,
+    success: bool,
+}
+
+#[derive(Clone, Copy, Hash, Eq, PartialEq, Debug, Default)]
+struct Projects {
+    jobs: [Project; 2],
+    runtime: u8,
+}
+
+fn projects(state: Projects, seen: &mut HashSet<Projects>) -> usize {
+    if !seen.insert(state) {
+        return 0;
+    }
+    let mut edges = 0;
+    for i in 0..2 {
+        let job = state.jobs[i];
+        let shift = i * 4;
+        let own = 15 << shift;
+        let present = (state.runtime & own) >> shift;
+        assert_eq!(present & !job.ledger, 0);
+        assert!(!job.visible || (present == 15 && job.waits == 2 && !job.closing));
+        assert!(!job.success || (job.explicit && job.done && job.ledger == 0 && !job.unconfirmed));
+        if job.done {
+            continue;
+        }
+        let mut step = |next: Project, runtime: u8| {
+            assert_eq!(state.runtime & !own, runtime & !own, "sibling changed");
+            assert!(!job.closing || next.closing && (!next.submitted || job.submitted));
+            let removed = state.runtime & !runtime;
+            if removed & (3 << shift) != 0 {
+                assert_eq!(job.ledger & 12, 0);
+            }
+            let mut successor = state;
+            successor.jobs[i] = next;
+            successor.runtime = runtime;
+            assert_ne!(state, successor);
+            edges += 1 + projects(successor, seen);
+        };
+        if !job.closing {
+            // Cancellation, failed start/wait, Drop, or explicit down after publication.
+            let closing = Project {
+                closing: true,
+                visible: false,
+                ..job
+            };
+            step(closing, state.runtime);
+            // An explicit down may also await the receipt left by failed or
+            // cancelled startup. Observing the receipt cannot affect the sweep.
+            step(
+                Project {
+                    explicit: true,
+                    ..closing
+                },
+                state.runtime,
+            );
+        }
+        if job.submitted {
+            // Accepted work can commit even after the caller cancelled.
+            let key = bit(job.ledger.count_ones() as usize);
+            step(
+                Project {
+                    submitted: false,
+                    ledger: job.ledger | key,
+                    ..job
+                },
+                state.runtime | (key << shift),
+            );
+        } else if job.closing {
+            if job.ledger == 0 {
+                step(
+                    Project {
+                        done: true,
+                        success: job.explicit,
+                        ..job
+                    },
+                    state.runtime,
+                );
+            } else {
+                if !job.transient {
+                    step(
+                        Project {
+                            transient: true,
+                            ..job
+                        },
+                        state.runtime,
+                    );
+                }
+                // Deadline or loss of authority: never acknowledge incomplete cleanup.
+                step(Project { done: true, ..job }, state.runtime);
+                let key = bit(7 - job.ledger.leading_zeros() as usize);
+                if job.unconfirmed {
+                    assert_eq!(present & key, 0);
+                    step(
+                        Project {
+                            ledger: job.ledger ^ key,
+                            unconfirmed: false,
+                            ..job
+                        },
+                        state.runtime,
+                    );
+                } else {
+                    // A non-forcing busy dependency is represented by the transient edge.
+                    assert_ne!(present & key, 0);
+                    step(
+                        Project {
+                            unconfirmed: true,
+                            ..job
+                        },
+                        state.runtime & !(key << shift),
+                    );
+                }
+            }
+        } else if job.ledger != 15 {
+            step(
+                Project {
+                    submitted: true,
+                    ..job
+                },
+                state.runtime,
+            );
+        } else if job.waits < 2 {
+            step(
+                Project {
+                    waits: job.waits + 1,
+                    ..job
+                },
+                state.runtime,
+            );
+        } else if !job.visible {
+            step(
+                Project {
+                    visible: true,
+                    ..job
+                },
+                state.runtime,
+            );
+        }
+    }
+    assert!(edges > 0 || state.jobs.iter().all(|j| j.done));
+    edges
+}
+
 fn main() {
+    let mut joint = HashSet::new();
+    let project_edges = projects(Projects::default(), &mut joint);
+    assert!(joint.iter().any(|s| s.jobs.iter().all(|j| j.visible)));
+    assert!(joint.iter().any(|s| s.jobs[0].success && s.jobs[1].visible));
+    assert!(joint
+        .iter()
+        .any(|s| s.jobs[0].closing && s.jobs[0].submitted && s.jobs[1].visible));
+    println!("projects: {} states, {project_edges} edges", joint.len());
     let mut allocations = HashSet::new();
     let mut allocation_edges = 0;
     for mask in 0..8 {

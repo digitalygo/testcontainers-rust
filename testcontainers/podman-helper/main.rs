@@ -106,6 +106,8 @@ fn owned(kind: Kind, item: &Value<'_>, key: &str, session: &str, network_id: Opt
 
 #[derive(Default)]
 struct Ledger {
+    project: bool,
+    ownership_lost: bool,
     // Ordered by dependency, then by exact lookup key and optional network ID.
     objects: BTreeSet<(Kind, String, Option<String>)>,
     uncertain: BTreeSet<(Kind, String)>,
@@ -258,7 +260,14 @@ impl Ledger {
 
     fn sweep(&mut self, socket: &Endpoint, token: &str, end: Instant) {
         self.discover(socket, token, end);
+        // Project shutdown needs a definitive 404 for every container before
+        // attempting any dependency. DELETE success alone is not readback.
+        let containers_first =
+            self.project && self.objects.iter().any(|(k, _, _)| *k == Kind::Container);
         self.objects.retain(|(kind, key, network_id)| {
+            if containers_first && *kind != Kind::Container {
+                return true;
+            }
             if Instant::now() >= end {
                 return true;
             }
@@ -273,7 +282,10 @@ impl Ledger {
             };
             match ownership(*kind, &item, key, token, network_id.as_deref()) {
                 Ownership::Unknown => return true,
-                Ownership::Foreign => return false,
+                Ownership::Foreign => {
+                    self.ownership_lost = true;
+                    return false;
+                }
                 Ownership::Mine => (),
             }
             // NetworkRm checks references by *name*, not by ID. Never ask
@@ -284,6 +296,7 @@ impl Ledger {
                 route
             };
             match request(socket, "DELETE", &target, &[]) {
+                Ok((200 | 204 | 404, _)) if self.project => true,
                 Ok((404, _)) => false,
                 // NetworkRm can return HTTP 200 with a per-network error.
                 Ok((200, _)) if *kind == Kind::Network => true,
@@ -293,7 +306,7 @@ impl Ledger {
         });
     }
 
-    fn cleanup(mut self, socket: &Endpoint, token: &str) {
+    fn cleanup(mut self, socket: &Endpoint, token: &str) -> io::Result<()> {
         let end = Instant::now() + Duration::from_secs(60);
         let mut pause = Duration::from_millis(100);
         while Instant::now() < end {
@@ -304,6 +317,12 @@ impl Ledger {
             thread::sleep(pause);
             pause = (pause * 2).min(Duration::from_secs(2));
         }
+        if self.project
+            && (self.ownership_lost || !self.objects.is_empty() || !self.uncertain.is_empty())
+        {
+            return Err(io::Error::other("project cleanup incomplete"));
+        }
+        Ok(())
     }
 }
 
@@ -322,7 +341,10 @@ fn main() -> io::Result<()> {
     let mut random = [0; 32];
     File::open("/dev/urandom")?.read_exact(&mut random)?;
     let token = random.map(|v| format!("{v:02x}")).concat();
-    let mut ledger = Ledger::default();
+    let mut ledger = Ledger {
+        project: env::args_os().nth(3).is_some_and(|s| s == "project"),
+        ..Ledger::default()
+    };
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
     protocol::send(&mut output, 100, token.as_bytes())?;
@@ -340,6 +362,5 @@ fn main() -> io::Result<()> {
             break;
         }
     }
-    ledger.cleanup(socket, &token);
-    Ok(())
+    ledger.cleanup(socket, &token)
 }

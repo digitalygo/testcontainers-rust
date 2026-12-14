@@ -1,5 +1,35 @@
 use super::*;
 
+#[cfg(feature = "docker-compose")]
+#[test]
+fn compose_pins_image_and_rejects_anonymous_volumes() {
+    let id = "a".repeat(64);
+    let mut image = json!({"Id":id,"Config":{}});
+    assert_eq!(project_image_config(&image).unwrap(), (id.clone(), false));
+    image["Healthcheck"] = json!({"Test":["CMD","true"]});
+    assert_eq!(project_image_config(&image).unwrap(), (id, true));
+    image["Config"]["Volumes"] = json!({"/data":{}});
+    assert!(project_image_config(&image).is_err());
+    image["Config"] = Value::Null;
+    assert!(project_image_config(&image).is_err());
+}
+
+#[cfg(feature = "docker-compose")]
+#[test]
+fn compose_projects_native_health_reports() {
+    use bollard::models::HealthStatusEnum::{HEALTHY, STARTING, UNHEALTHY};
+
+    for (status, expected) in [
+        ("starting", STARTING),
+        ("healthy", HEALTHY),
+        ("unhealthy", UNHEALTHY),
+    ] {
+        let raw = json!({"State":{"Running":true,"Health":{"Status":status}}});
+        let state = spec::inspect(raw).unwrap().state.unwrap();
+        assert_eq!(state.health.unwrap().status, Some(expected));
+    }
+}
+
 #[test]
 fn rejects_ambiguous_socket_urls() {
     for value in [

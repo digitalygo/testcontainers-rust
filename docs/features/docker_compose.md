@@ -4,6 +4,63 @@ Testcontainers for Rust supports running multi-container applications defined in
 
 > **Note:** Docker Compose support is currently only available for async runtimes. Synchronous/blocking support may be added in a future release.
 
+## Native rootless Podman
+
+With the `docker-compose` feature and `TESTCONTAINERS_PROVIDER=podman` on Linux,
+`DockerCompose::with_auto_client(&["project.yml"]).await?` uses the
+[native Libpod transport](configuration.md#native-rootless-podman-on-linux) without
+probing Docker. Explicit local and containerised clients remain Docker-only.
+The Docker examples below do not describe the native subset.
+
+Use a trusted regular UTF-8 file containing one YAML document, at most 64 KiB,
+4,096 parser events and six collection levels. Both auto options must specify
+the same single path without a project directory. `up()` validates the whole
+file before connecting. The supported fields are:
+
+- `services`: one to 16 services. Service and volume names use lowercase DNS
+  labels up to 63 characters, excluding `localhost`. Each service gets its name
+  as an alias on the private default network.
+- `image`: required, with a dotted registry host, no registry port and an explicit
+  tag. The historical fixture `testcontainers/helloworld:1.3.0` alone expands
+  to `docker.io/testcontainers/helloworld:1.3.0`. Missing images are pulled by
+  Podman. Image volume declarations are rejected to avoid anonymous storage.
+- `ports`: string list, for example `['80']` for a dynamic loopback port or
+  `['127.0.0.1:18080:80/tcp']` for a fixed one. TCP only, optional `/tcp`,
+  no ranges or duplicate targets. Image `EXPOSE` does not publish ports.
+- `environment`: literal string map with shell identifier keys. `command`:
+  nonempty string list, not a shell string. Quote numeric and boolean strings.
+- `depends_on`: nonempty list of service names for start ordering only.
+  Lists have at most 64 entries. Scalar values have at most 4,096 bytes.
+- `volumes`: declare used names at the top level, for example `volumes: {cache: {}}`.
+  Service entries such as `volumes: ['cache:/data']` share a project-local
+  read-write volume. Use absolute targets with simple path segments. No host paths,
+  external resources, custom names or implicit mounts.
+
+Use remove mode and configure options before `up()`. Native projects always
+remove their volumes and keep images. `up()` rejects `with_remove_volumes(false)`
+or `with_remove_images(true)` before allocation. Once the project starts or
+cleanup is pending, these calls log a warning and do not change the policy.
+`down()` reports the cleanup result, not an option error. An error does not
+mean resources were retained: some or all may already have been deleted.
+
+There is no build, forced pull, image removal, retention, environment
+substitution, merge, include, anchor, alias, custom tag, `container_name`,
+privilege or other Compose field support. Dollar signs are rejected throughout.
+Set `with_wait(false)` for one-shot services. Otherwise every service must be
+running and report healthy if it has a health check. On Podman 5.4.2, image
+inspect reports `Healthcheck.Test` and container inspect reports
+`State.Health.Status`. While the status is `starting`, `up()` keeps polling
+without exposing handles. A missing required report or `unhealthy` fails startup.
+`with_wait_for_service`
+adds a per-service wait. Startup including all waits has a 60-second deadline.
+
+A project name is diagnostic only. Each successful `up()` exposes its own
+`RawContainer` handles. A second `up()` on a running stack fails. `down()` waits
+up to 75 seconds for the project's helper to confirm removal. A timeout or
+incomplete cleanup returns an error. Cancellation, failed startup, drop and
+process death trigger asynchronous cleanup, subject to the same daemon and
+ownership limits as other managed native resources.
+
 ## Installation
 
 Add the `docker-compose` feature to your dependencies:

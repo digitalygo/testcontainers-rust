@@ -59,6 +59,8 @@ mod podman;
 #[cfg(target_os = "linux")]
 mod podman_cleanup;
 pub use factory::docker_client_instance;
+#[cfg(all(feature = "docker-compose", target_os = "linux"))]
+pub(crate) use factory::podman_selected;
 #[cfg(any(feature = "docker-compose", feature = "host-port-exposure"))]
 pub(crate) use factory::require_docker;
 pub(crate) use factory::require_managed_podman;
