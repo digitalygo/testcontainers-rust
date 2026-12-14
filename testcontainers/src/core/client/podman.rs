@@ -38,6 +38,8 @@ const SESSION_ID: &str = "org.testcontainers.session-id";
 
 pub(super) struct Podman {
     api: Transport,
+    #[cfg(feature = "docker-compose")]
+    project: bool,
     session: OnceCell<Session>,
     allocation: Mutex<()>,
 }
@@ -131,6 +133,8 @@ async fn connect(
         config,
         backend: Backend::Podman(Podman {
             api,
+            #[cfg(feature = "docker-compose")]
+            project,
             session,
             allocation: Mutex::new(()),
         }),
@@ -139,6 +143,10 @@ async fn connect(
 
 #[cfg(feature = "docker-compose")]
 impl Client {
+    pub(crate) fn is_podman_project(&self) -> bool {
+        matches!(&self.backend, Backend::Podman(p) if p.project)
+    }
+
     pub(crate) async fn podman_project() -> Result<Arc<Self>, ClientError> {
         super::require_managed_podman(false)?;
         let config = env::Config::podman()?;

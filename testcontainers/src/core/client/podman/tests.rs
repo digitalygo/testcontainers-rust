@@ -173,7 +173,13 @@ fn script(replies: Vec<(String, u16, Value)>) -> (Podman, tokio::task::JoinHandl
                 }
                 assert!(!line.to_ascii_lowercase().starts_with("x-registry-"));
             }
-            let body = if status == 204 {
+            if status == 101 {
+                reader.get_mut().write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n").await.unwrap();
+                continue;
+            }
+            let body = if expected.contains("/logs?") {
+                value.as_str().unwrap().to_owned()
+            } else if status == 204 {
                 String::new()
             } else {
                 value.to_string()
@@ -188,6 +194,8 @@ fn script(replies: Vec<(String, u16, Value)>) -> (Podman, tokio::task::JoinHandl
     (
         Podman {
             api: Transport::new(path).unwrap(),
+            #[cfg(feature = "docker-compose")]
+            project: false,
             session: OnceCell::new(),
             allocation: Mutex::new(()),
         },
@@ -397,6 +405,62 @@ async fn quiet_pull_honors_in_band_errors_and_http_errors() {
             .unwrap_err();
         server.await.unwrap();
         assert!(err.to_string().contains("registry denied"));
+    }
+}
+
+#[cfg(feature = "docker-compose")]
+#[tokio::test]
+async fn raw_exec_container_readiness_discards_only_project_logs() {
+    use crate::core::{
+        error::{TestcontainersError, WaitContainerError},
+        logs::WaitLogError,
+        ExecCommand, RawContainer, WaitFor,
+    };
+
+    for project in [false, true] {
+        let exec = "a".repeat(64);
+        let (recorder, server) = script(vec![
+            ("GET /v5.4.2/libpod/info ".into(), 200, json!({
+                "host":{"security":{"rootless":true}},
+                "version":{"APIVersion":"5.4.2","Version":"5.4.2"}
+            })),
+            ("POST /v5.4.2/libpod/containers/web/exec ".into(), 201, json!({"Id":exec})),
+            (format!("POST /v5.4.2/libpod/exec/{exec}/start "), 101, Value::Null),
+            (
+                "GET /v5.4.2/libpod/containers/web/logs?stdout=true&stderr=false&follow=true&tail=all ".into(),
+                200,
+                json!("\x01\0\0\0\0\0\0\x07fixture"),
+            ),
+        ]);
+        let client = connect(
+            recorder.api.socket.path.clone(),
+            env::Config::podman().unwrap(),
+            project,
+        )
+        .await
+        .unwrap();
+        let raw = RawContainer::new("web".into(), client.clone());
+        let result = raw
+            .exec(
+                ExecCommand::new(["true"])
+                    .with_container_ready_conditions(vec![WaitFor::message_on_stdout("missing")]),
+            )
+            .await;
+        server.await.unwrap();
+        if project {
+            client.close_project().unwrap().await.unwrap().unwrap();
+        }
+        let Err(TestcontainersError::WaitContainer(WaitContainerError::WaitLog(
+            WaitLogError::EndOfStream(frames),
+        ))) = result
+        else {
+            panic!("expected container log EOF");
+        };
+        if project {
+            assert!(frames.is_empty());
+        } else {
+            assert_eq!(frames, [Bytes::from_static(b"fixture")]);
+        }
     }
 }
 
