@@ -1,5 +1,6 @@
 //! One project, one private Libpod client. No label discovery or shared runner cache.
 mod document;
+mod interpolate;
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +16,7 @@ use super::*;
 use crate::core::{client::ClientError, network::NetworkAttachments, NetworkAttachment};
 
 pub(super) fn unsupported() -> ComposeError {
-    ClientError::UnsupportedPodman("Compose requires one matching file, remove mode, default volume removal, no build/pull/image removal, project directory or interpolation environment").into()
+    ClientError::UnsupportedPodman("Compose requires matching file lists, remove mode, default volume removal, no build/pull/image removal or project directory").into()
 }
 
 fn failure(stage: &'static str) -> ComposeError {
@@ -26,36 +27,52 @@ pub(super) fn project(
     local: LocalComposeOptions,
     containerised: ContainerisedComposeOptions,
 ) -> Result<DockerCompose> {
-    if local.compose_files.len() != 1
-        || containerised.compose_files.len() != 1
-        || local.compose_files[0].as_os_str() != containerised.compose_files[0].as_os_str()
+    if !(1..=8).contains(&local.compose_files.len())
+        || local
+            .compose_files
+            .iter()
+            .any(|path| path.as_os_str().is_empty())
+        || !local
+            .compose_files
+            .iter()
+            .map(|p| p.as_os_str())
+            .eq(containerised.compose_files.iter().map(|p| p.as_os_str()))
         || containerised.project_directory.is_some()
     {
         return Err(unsupported());
     }
     Ok(DockerCompose::new(Arc::new(client::ComposeClient::Native(
-        local.compose_files[0].clone(),
+        local.compose_files,
     ))))
 }
 
-async fn read_plan(path: &Path) -> Result<Vec<document::Service>> {
-    // O_NONBLOCK prevents a FIFO from wedging the filesystem worker before fstat.
+async fn read_plan(
+    paths: &[PathBuf],
+    vars: &HashMap<String, String>,
+) -> Result<Vec<document::Service>> {
     let invalid = || failure("invalid or unsupported native Compose document or file");
-    let file = tokio::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path)
-        .await
-        .map_err(|_| invalid())?;
-    if !file.metadata().await.map_err(|_| invalid())?.is_file() {
-        return Err(invalid());
+    let mut remaining = document::MAX_BYTES;
+    let mut files = Vec::new();
+    for path in paths {
+        // O_NONBLOCK prevents a FIFO from wedging the filesystem worker before fstat.
+        let file = tokio::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
+            .open(path)
+            .await
+            .map_err(|_| invalid())?;
+        if !file.metadata().await.map_err(|_| invalid())?.is_file() {
+            return Err(invalid());
+        }
+        let mut text = String::new();
+        file.take(remaining as u64 + 1)
+            .read_to_string(&mut text)
+            .await
+            .map_err(|_| invalid())?;
+        remaining = remaining.checked_sub(text.len()).ok_or_else(invalid)?;
+        files.push(text);
     }
-    let mut text = String::new();
-    file.take(document::MAX_BYTES as u64 + 1)
-        .read_to_string(&mut text)
-        .await
-        .map_err(|_| invalid())?;
-    document::parse(&text).ok_or_else(invalid)
+    document::parse(&files, vars).ok_or_else(invalid)
 }
 
 type Project = (Arc<Client>, HashMap<String, RawContainer>);
@@ -77,16 +94,11 @@ impl Drop for Startup<'_> {
     }
 }
 
-pub(super) async fn up(stack: &mut DockerCompose, path: &Path) -> Result<Project> {
+pub(super) async fn up(stack: &mut DockerCompose, paths: &[PathBuf]) -> Result<Project> {
     if stack.docker_client.is_some() || stack.native_cleanup.is_some() {
         return Err(failure("native Compose project already started or closing"));
     }
-    if stack.build
-        || stack.pull
-        || stack.remove_images
-        || !stack.remove_volumes
-        || !stack.env_vars.is_empty()
-    {
+    if stack.build || stack.pull || stack.remove_images || !stack.remove_volumes {
         return Err(unsupported());
     }
     let deadline = Duration::from_secs(60);
@@ -100,7 +112,7 @@ pub(super) async fn up(stack: &mut DockerCompose, path: &Path) -> Result<Project
         }
     }
     timeout(deadline, async {
-        let mut plan = read_plan(path).await?;
+        let mut plan = read_plan(paths, &stack.env_vars).await?;
         if stack
             .wait_strategies
             .keys()

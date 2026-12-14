@@ -7,7 +7,7 @@ pub(super) mod local;
 
 pub(super) enum ComposeClient {
     #[cfg(target_os = "linux")]
-    Native(PathBuf),
+    Native(Vec<PathBuf>),
     Local(local::LocalComposeCli),
     Containerised(Box<containerised::ContainerisedComposeCli>),
 }

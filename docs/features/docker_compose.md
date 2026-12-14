@@ -12,10 +12,42 @@ With the `docker-compose` feature and `TESTCONTAINERS_PROVIDER=podman` on Linux,
 probing Docker. Explicit local and containerised clients remain Docker-only.
 The Docker examples below do not describe the native subset.
 
-Use a trusted regular UTF-8 file containing one YAML document, at most 64 KiB,
-4,096 parser events and six collection levels. Both auto options must specify
-the same single path without a project directory. `up()` validates the whole
-file before connecting. The supported fields are:
+Pass the same ordered list of one to eight paths in both auto options, without
+a project directory. Use trusted regular UTF-8 files, one YAML document per
+file, at most 4,096 parser events and six collection levels each. `up()` checks
+all files and the merged project before connecting. For example:
+
+```rust
+let mut stack = DockerCompose::with_auto_client(&["base.yml", "test.yml"])
+    .await?
+    .with_env("TAG", "alpine");
+stack.up().await?;
+```
+
+Native mode applies [Compose interpolation](https://docs.docker.com/reference/compose-file/interpolation/)
+to string values, never keys, separately before merging each file. For example,
+`image: docker.io/library/nginx:${TAG:?missing}` uses the explicit `TAG` above.
+Only `with_env` and `with_env_vars` supply variables. Native mode does not read
+process variables or `.env` files for substitution, and does not automatically
+pass these variables to containers. Use shell identifier names, `$VAR`, `${VAR}`,
+`$$` for a literal dollar, and `:-`, `-`, `:?`, `?`, `:+` or `+` inside braces.
+Operator words can nest eight levels. Invalid expressions and unresolved direct
+references fail rather than becoming empty strings. Errors omit required messages
+and values. Replacements stay strings and are not expanded or parsed again.
+
+The files together, the explicit variable names and values together, and the
+expanded YAML keys and values together each have a separate 64 KiB limit.
+Scalar strings and variable values cannot contain control characters or exceed
+4,096 bytes, including after expansion.
+
+Following the [Compose merge rules](https://docs.docker.com/reference/compose-file/merge/),
+later files can supply partial services. They merge maps by key, replace `image`
+and the entire `command`, and combine dependency names. New ports and mounts
+append. Across files, identical TCP bindings coalesce (including omitted `/tcp`),
+and the last volume source wins for each target. Different bindings for the same
+container port fail. Each file must use supported fields and types even when a
+later file overrides them. The merged project must use every declared volume.
+The supported fields are:
 
 - `services`: one to 16 services. Service and volume names use lowercase DNS
   labels up to 63 characters, excluding `localhost`. Each service gets its name
@@ -27,7 +59,7 @@ file before connecting. The supported fields are:
 - `ports`: string list, for example `['80']` for a dynamic loopback port or
   `['127.0.0.1:18080:80/tcp']` for a fixed one. TCP only, optional `/tcp`,
   no ranges or duplicate targets. Image `EXPOSE` does not publish ports.
-- `environment`: literal string map with shell identifier keys. `command`:
+- `environment`: string map with shell identifier keys. `command`:
   nonempty string list, not a shell string. Quote numeric and boolean strings.
 - `depends_on`: nonempty list of service names for start ordering only.
   Lists have at most 64 entries. Scalar values have at most 4,096 bytes.
@@ -43,9 +75,9 @@ cleanup is pending, these calls log a warning and do not change the policy.
 `down()` reports the cleanup result, not an option error. An error does not
 mean resources were retained: some or all may already have been deleted.
 
-There is no build, forced pull, image removal, retention, environment
-substitution, merge, include, anchor, alias, custom tag, `container_name`,
-privilege or other Compose field support. Dollar signs are rejected throughout.
+There is no build, forced pull, image removal, retention, include, anchor,
+alias, directive, YAML tag (including `!reset` and `!override`), `container_name`,
+privilege or other Compose field support. Duplicate mapping keys fail.
 Set `with_wait(false)` for one-shot services. Otherwise every service must be
 running and report healthy if it has a health check. On Podman 5.4.2, image
 inspect reports `Healthcheck.Test` and container inspect reports

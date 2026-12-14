@@ -1,17 +1,19 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use yaml_rust2::{parser::Parser, scanner::TScalarStyle, Event, Yaml, YamlLoader};
 
+use super::interpolate::{identifier, Interpolation};
 use crate::core::{managed::Managed, ImageReference, ImageSelection, Mount};
 
 pub(super) const MAX_BYTES: usize = 64 * 1024;
+pub(super) const MAX_SCALAR: usize = 4096;
 
 // Check the event stream before loading a tree: aliases must never expand, even
 // in ignored fields. YamlLoader rejects duplicate mapping keys at every level.
 fn document(input: &str) -> Option<Yaml> {
     if input.len() > MAX_BYTES
-        || input.contains(['\0', '$'])
-        || input.lines().any(|line| line.starts_with('%'))
+        || input.contains(['\0', '\u{feff}'])
+        || input.split(['\r', '\n']).any(|line| line.starts_with('%'))
     {
         return None;
     }
@@ -30,7 +32,7 @@ fn document(input: &str) -> Option<Yaml> {
                 TScalarStyle::Plain | TScalarStyle::SingleQuoted | TScalarStyle::DoubleQuoted,
                 0,
                 None,
-            ) if s.len() <= 4096 && !s.contains('$') && !s.chars().any(char::is_control) => (),
+            ) if s.len() <= MAX_SCALAR && !s.chars().any(char::is_control) => (),
             _ => return None,
         }
     }
@@ -44,11 +46,19 @@ pub(super) struct Service {
     pub env: Vec<String>,
     pub ports: BTreeMap<u16, u16>,
     pub mounts: Vec<Mount>,
+}
+
+#[derive(Default)]
+struct Fragment {
+    image: Option<String>,
+    command: Option<Vec<String>>,
+    env: BTreeMap<String, String>,
+    ports: BTreeMap<u16, u16>,
+    mounts: BTreeMap<String, String>,
     dependencies: HashSet<String>,
 }
 
-fn logical_name(value: &Yaml) -> Option<String> {
-    let name = value.as_str()?;
+fn logical_name(name: &str) -> Option<String> {
     let valid = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     (name.len() <= 63
         && valid(*name.as_bytes().first()?)
@@ -89,85 +99,58 @@ fn strings(value: &Yaml) -> Option<Vec<String>> {
         .collect()
 }
 
-pub(super) fn parse(text: &str) -> Option<Vec<Service>> {
-    let root = document(text)?;
-    for key in root.as_hash()?.keys() {
-        if !matches!(key.as_str()?, "services" | "volumes") {
-            return None;
-        }
-    }
-    let mut volumes = BTreeMap::new();
-    if !root["volumes"].is_badvalue() {
-        for (key, value) in root["volumes"].as_hash()? {
-            if !value.as_hash()?.is_empty() {
-                return None;
-            }
-            volumes.insert(logical_name(key)?, Managed::default());
-        }
-    }
-    let services = root["services"].as_hash()?;
-    if !(1..=16).contains(&services.len()) {
-        return None;
-    }
-    let mut fixed = HashSet::new();
-    let mut used = HashSet::new();
-    let mut pending = Vec::new();
-    for (key, spec) in services {
-        let mut service = Service {
-            name: logical_name(key)?,
-            image: image(&spec["image"])?,
-            command: None,
-            env: vec![],
-            ports: BTreeMap::new(),
-            mounts: vec![],
-            dependencies: HashSet::new(),
-        };
+impl Fragment {
+    // Validate each field as it arrives, even when a later file replaces it.
+    fn merge(&mut self, spec: &Yaml) -> Option<()> {
         for (field, value) in spec.as_hash()? {
             match field.as_str()? {
-                "image" => (),
+                "image" => self.image = Some(image(value)?),
                 "command" => {
                     let command = strings(value)?;
                     if command[0].is_empty() {
                         return None;
                     }
-                    service.command = Some(command);
+                    self.command = Some(command);
                 }
                 "environment" => {
                     for (key, value) in value.as_hash()? {
                         let key = key.as_str()?;
-                        if key.is_empty()
-                            || key.as_bytes()[0].is_ascii_digit()
-                            || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-                        {
+                        if !identifier(key) {
                             return None;
                         }
-                        service.env.push(format!("{key}={}", value.as_str()?));
+                        self.env.insert(key.to_owned(), value.as_str()?.to_owned());
                     }
                 }
                 "ports" => {
+                    let mut targets = HashSet::new();
                     for entry in strings(value)? {
                         let entry = entry.strip_suffix("/tcp").unwrap_or(&entry);
                         let (host, target) = if let Some(pair) = entry.strip_prefix("127.0.0.1:") {
                             let (host, target) = pair.split_once(':')?;
-                            let host = number(host)?;
-                            if !fixed.insert(host) {
-                                return None;
-                            }
-                            (host, number(target)?)
+                            (number(host)?, number(target)?)
                         } else {
                             (0, number(entry)?)
                         };
-                        if service.ports.insert(target, host).is_some() {
+                        // TCP and loopback are fixed. A different published
+                        // port for the same target cannot fit the native API.
+                        if !targets.insert(target)
+                            || self
+                                .ports
+                                .insert(target, host)
+                                .is_some_and(|previous| previous != host)
+                        {
                             return None;
                         }
                     }
                 }
                 "depends_on" => {
+                    let mut names = HashSet::new();
                     for dep in strings(value)? {
-                        if !service.dependencies.insert(dep) {
+                        if !names.insert(logical_name(&dep)?) {
                             return None;
                         }
                     }
+                    self.dependencies.extend(names);
                 }
                 "volumes" => {
                     let mut targets = HashSet::new();
@@ -182,29 +165,91 @@ pub(super) fn parse(text: &str) -> Option<Vec<Service>> {
                         {
                             return None;
                         }
-                        let mut mount = Mount::managed_volume(path);
-                        mount.managed = Some(volumes.get(name)?.clone());
-                        service.mounts.push(mount);
-                        used.insert(name.to_owned());
+                        self.mounts.insert(path.to_owned(), logical_name(name)?);
                     }
                 }
                 _ => return None,
             }
         }
-        pending.push(service);
+        (self.mounts.len() <= 64 && self.ports.len() <= 64 && self.dependencies.len() <= 64)
+            .then_some(())
     }
-    if used.len() != volumes.len() {
-        return None;
+}
+
+pub(super) fn parse(files: &[String], vars: &HashMap<String, String>) -> Option<Vec<Service>> {
+    let mut interpolation = Interpolation::new(vars)?;
+    let mut volumes = BTreeMap::new();
+    let mut pending: Vec<(String, Fragment)> = Vec::new();
+    for text in files {
+        let mut root = document(text)?;
+        interpolation.apply(&mut root)?;
+        for (key, entries) in root.as_hash()? {
+            match key.as_str()? {
+                "volumes" => {
+                    for (key, value) in entries.as_hash()? {
+                        if !value.as_hash()?.is_empty() {
+                            return None;
+                        }
+                        volumes
+                            .entry(logical_name(key.as_str()?)?)
+                            .or_insert_with(Managed::default);
+                    }
+                }
+                "services" => {
+                    for (key, spec) in entries.as_hash()? {
+                        let name = logical_name(key.as_str()?)?;
+                        if let Some((_, service)) = pending.iter_mut().find(|(n, _)| *n == name) {
+                            service.merge(spec)?;
+                        } else {
+                            if pending.len() == 16 {
+                                return None;
+                            }
+                            let mut service = Fragment::default();
+                            service.merge(spec)?;
+                            pending.push((name, service));
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
     }
+    let mut fixed = HashSet::new();
+    let mut used = HashSet::new();
     let mut ordered = vec![];
     let mut ready = HashSet::new();
     while !pending.is_empty() {
         let index = pending
             .iter()
-            .position(|s| s.dependencies.is_subset(&ready))?;
-        let service = pending.remove(index);
-        ready.insert(service.name.clone());
-        ordered.push(service);
+            .position(|(_, s)| s.dependencies.is_subset(&ready))?;
+        let (name, service) = pending.remove(index);
+        if service
+            .ports
+            .values()
+            .any(|&host| host != 0 && !fixed.insert(host))
+        {
+            return None;
+        }
+        let mut mounts = vec![];
+        for (target, source) in service.mounts {
+            let mut mount = Mount::managed_volume(target);
+            mount.managed = Some(volumes.get(&source)?.clone());
+            mounts.push(mount);
+            used.insert(source);
+        }
+        ready.insert(name.clone());
+        ordered.push(Service {
+            name,
+            image: service.image?,
+            command: service.command,
+            env: service
+                .env
+                .into_iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect(),
+            ports: service.ports,
+            mounts,
+        });
     }
-    Some(ordered)
+    (!ordered.is_empty() && used.len() == volumes.len()).then_some(ordered)
 }

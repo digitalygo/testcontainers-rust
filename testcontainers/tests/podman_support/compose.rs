@@ -13,14 +13,16 @@ pub(super) async fn preflight() -> anyhow::Result<()> {
         format!("services: {{web: {{image: bad, secret: {secret}}}}}"),
     )?;
     let auto = || DockerCompose::with_auto_client(vec![path.clone()]);
-    let mut stack = auto().await?;
+    let mut stack = auto().await?.with_env("TOKEN", secret);
     let err = stack.up().await.unwrap_err();
     assert!(err.to_string().contains("document"));
     assert!(!format!("{err:?} {err}").contains(secret));
     assert!(stack.services().is_empty());
     stack.down().await?;
     for options in [
-        AutoComposeOptions::new(&[&path, &path]),
+        AutoComposeOptions::new(&[&path, &path])
+            .with_containerised_options(ContainerisedComposeOptions::new(&[&path])),
+        AutoComposeOptions::new(&[&path; 9]),
         AutoComposeOptions::new(&[&path])
             .with_containerised_options(ContainerisedComposeOptions::new(&["other"])),
         AutoComposeOptions::from_containerised(
@@ -38,7 +40,6 @@ pub(super) async fn preflight() -> anyhow::Result<()> {
         volumes,
         auto().await?.with_build(true),
         auto().await?.with_pull(true),
-        auto().await?.with_env("TOKEN", secret),
     ] {
         assert!(!format!("{stack:?}").contains(secret));
         assert!(stack
@@ -46,8 +47,25 @@ pub(super) async fn preflight() -> anyhow::Result<()> {
             .await
             .unwrap_err()
             .to_string()
-            .contains("requires one matching file"));
+            .contains("requires matching file lists"));
     }
+    let extra = dir.path().join("extra.yml");
+    fs::write(
+        &path,
+        format!("services: {{web: {{image: '${{MISSING:?{secret}}}'}}}}"),
+    )?;
+    fs::write(
+        &extra,
+        "services: {web: {image: docker.io/library/nginx:alpine}}",
+    )?;
+    let mut stack = DockerCompose::with_auto_client(vec![path.clone(), extra])
+        .await?
+        .with_env("TOKEN", secret);
+    let error = stack.up().await.unwrap_err();
+    assert!(error.to_string().contains("document"));
+    assert!(!format!("{stack:?} {error:?} {error}").contains(secret));
+    assert!(stack.services().is_empty());
+    stack.down().await?;
     fs::write(&path, include_str!("../test-compose.yml"))?;
     let mut unknown = auto()
         .await?
@@ -94,6 +112,74 @@ pub(super) async fn initialization_error(dir: &Path, category: &str) -> anyhow::
     }
     assert!(stack.services().is_empty());
     stack.down().await?;
+    Ok(())
+}
+
+const IMAGE: &str = "docker.io/library/nginx:alpine";
+
+#[test]
+fn interpolation_ignores_process_environment() {
+    interpolation_fixture(false);
+}
+
+#[test]
+fn interpolation_ignores_dotenv() {
+    interpolation_fixture(true);
+}
+
+fn interpolation_fixture(dotenv: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("probe.sock");
+    let probe = podman_support::Trace::listen(&socket, Some("{}".into()));
+    let endpoint = format!("unix://{}", socket.display());
+    fs::write(
+        dir.path().join("project.yml"),
+        "services: {web: {image: '${REQUIRED_IMAGE:?not-for-diagnostics}'}}",
+    )
+    .unwrap();
+    let mut child = command("compose-interpolation");
+    child
+        .env_clear()
+        .env("TC_NATIVE_CHILD", "compose-interpolation")
+        .env("TESTCONTAINERS_PROVIDER", "podman")
+        .env("CONTAINER_HOST", &endpoint)
+        .env("DOCKER_HOST", &endpoint)
+        .current_dir(dir.path());
+    if dotenv {
+        fs::write(dir.path().join(".env"), format!("REQUIRED_IMAGE={IMAGE}\n")).unwrap();
+    } else {
+        child.env("REQUIRED_IMAGE", IMAGE);
+    }
+    assert!(child.status().unwrap().success());
+    assert_eq!(probe.count(""), 0);
+}
+
+pub(super) async fn interpolation() -> anyhow::Result<()> {
+    let path = env::current_dir()?.join("project.yml");
+    // A resolved image reaches the next preflight check, never a daemon.
+    let project = || async {
+        DockerCompose::with_auto_client(vec![path.clone()])
+            .await
+            .map(|stack| stack.with_wait_for_service("missing", WaitFor::Nothing))
+    };
+    let mut stack = project().await?;
+    let error = stack.up().await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Testcontainers error: native Podman Libpod: invalid or unsupported native Compose document or file"
+    );
+    let diagnostic = format!("{stack:?} {error:?}");
+    for private in ["REQUIRED_IMAGE", "not-for-diagnostics", IMAGE] {
+        assert!(!diagnostic.contains(private));
+    }
+    assert!(stack.services().is_empty());
+    stack.down().await?;
+
+    let mut explicit = project().await?.with_env("REQUIRED_IMAGE", IMAGE);
+    let error = explicit.up().await.unwrap_err();
+    assert!(error.to_string().contains("unknown service"), "{error}");
+    assert!(explicit.services().is_empty());
+    explicit.down().await?;
     Ok(())
 }
 
@@ -167,7 +253,39 @@ pub(super) async fn run(dir: &Path, mode: &str) -> anyhow::Result<()> {
         stack.down().await?;
         return Ok(());
     }
-    let mut a = if mode == "compose-log-eof" {
+    let mut a = if mode == "compose-merge" {
+        let base = dir.join("base.yml");
+        let extra = dir.join("override.yml");
+        fs::write(
+            &base,
+            FILE.replace("verified", "base")
+                .replace("180", "0")
+                .replace("nginx:alpine", "nginx:${TAG:?missing}"),
+        )?;
+        fs::write(
+            &extra,
+            r#"services:
+  peer:
+    command: [sleep, '${SECONDS_TO_WAIT:-180}']
+    environment: {MODE: '$MODE'}
+    volumes: ['cache:/shared']
+  web:
+    ports: ['${PORT}/tcp']
+"#,
+        )?;
+        DockerCompose::with_auto_client(vec![base, extra])
+            .await?
+            .with_env("TAG", "alpine")
+            .with_env_vars(
+                [
+                    ("MODE".into(), "verified".into()),
+                    ("PORT".into(), "80".into()),
+                ]
+                .into(),
+            )
+            .with_project_name("same")
+            .with_wait_for_service("web", WaitFor::message_on_stderr("start worker processes"))
+    } else if mode == "compose-log-eof" {
         let file = FILE.replace(r#"ports: ["80"]"#, r#"command: ["echo", "fixture-output"]"#);
         project(dir, &file)
             .await?
@@ -190,7 +308,7 @@ pub(super) async fn run(dir: &Path, mode: &str) -> anyhow::Result<()> {
         assert!(!diagnostics.contains("missing-marker"));
         assert!(!diagnostics.contains("fixture-output"));
     }
-    if mode != "compose" {
+    if !matches!(mode, "compose" | "compose-merge") {
         assert!(a.services().is_empty());
         assert!(a.up().await.unwrap_err().to_string().contains("closing"));
         fs::write(dir.join("settle"), "ready")?;
@@ -261,9 +379,19 @@ pub(super) async fn run(dir: &Path, mode: &str) -> anyhow::Result<()> {
 #[test]
 #[ignore = "native Podman acceptance"]
 fn isolated_projects() {
+    check_isolation("compose");
+}
+
+#[test]
+#[ignore = "native Podman acceptance"]
+fn merged_projects() {
+    check_isolation("compose-merge");
+}
+
+fn check_isolation(mode: &str) {
     let host = Host::new();
     let (trace, socket) = host.proxy(None);
-    let mut child = host.launch("compose", &socket, "");
+    let mut child = host.launch(mode, &socket, "");
     let path = |name| host.dir.path().join(name);
     eventually(|| {
         assert!(child.try_wait().unwrap().is_none());

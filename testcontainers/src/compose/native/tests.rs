@@ -1,4 +1,274 @@
-use super::document::parse;
+use std::{collections::HashMap, fs};
+
+use super::document::{self, Service};
+
+fn parse(text: &str) -> Option<Vec<Service>> {
+    document::parse(&[text.into()], &HashMap::new())
+}
+
+#[test]
+fn exact_ordered_path_contract() {
+    use super::{project, ContainerisedComposeOptions as Container, LocalComposeOptions as Local};
+    let options = |a: &[&str], b: &[&str]| project(Local::new(a), Container::new(b));
+    assert!(options(&[], &[]).is_err());
+    assert!(options(&[""], &[""]).is_err());
+    assert!(options(&["x"; 8], &["x"; 8]).is_ok());
+    assert!(options(&["x"; 9], &["x"; 9]).is_err());
+    assert!(options(&["a", "b"], &["b", "a"]).is_err());
+    assert!(options(&["a", "b"], &["a"]).is_err());
+    assert!(options(&["a/b"], &["a//b"]).is_err());
+    assert!(project(
+        Local::new(&["x"]),
+        Container::new(&["x"]).with_project_directory(".")
+    )
+    .is_err());
+}
+
+#[tokio::test]
+async fn only_bounded_regular_files_before_startup() {
+    use rustix::fs::{mkfifoat, Mode, CWD};
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [dir.path().join("base"), dir.path().join("extra")];
+    let vars = HashMap::new();
+    fs::write(
+        &paths[0],
+        "services: {app: {image: docker.io/library/alpine:3.23}}",
+    )
+    .unwrap();
+    assert!(super::read_plan(&paths, &vars).await.is_err());
+    mkfifoat(CWD, &paths[1], Mode::RUSR).unwrap();
+    assert!(super::read_plan(&paths, &vars).await.is_err());
+    fs::remove_file(&paths[1]).unwrap();
+    fs::write(&paths[1], [0xff]).unwrap();
+    assert!(super::read_plan(&paths, &vars).await.is_err());
+    fs::write(
+        &paths[1],
+        format!("{{}}\n#{}", "x".repeat(document::MAX_BYTES - 4)),
+    )
+    .unwrap();
+    assert!(super::read_plan(&paths, &vars).await.is_err());
+    fs::write(&paths[1], "services: {app: {command: [echo]}}").unwrap();
+    let plan = super::read_plan(&paths, &vars).await.unwrap();
+    assert_eq!(plan[0].command.as_ref().unwrap(), &["echo"]);
+}
+
+#[test]
+fn merges_typed_fragments_before_graph_validation() {
+    let files = [
+        r#"services:
+  app:
+    command: [old, argument]
+    environment: {FIRST: a, MODE: old}
+    depends_on: [web]
+    volumes: ['cache:/data', 'cache:/old']
+    ports: ['80', '127.0.0.1:18081:81']
+  web: {image: docker.io/library/nginx:alpine}
+volumes: {cache: {}}"#
+            .into(),
+        r#"services:
+  app:
+    image: docker.io/library/nginx:alpine
+    command: [new]
+    environment: {MODE: middle, LAST: b}
+    depends_on: [web, db]
+    volumes: ['${SOURCE}:/data']
+    ports: ['${PORT}/tcp', '127.0.0.1:18081:81/tcp', '82']
+  db: {image: docker.io/library/alpine:3.23, volumes: ['store:/db']}"#
+            .into(),
+        r#"services:
+  app:
+    image: docker.io/library/alpine:3.23
+    environment: {MODE: final}
+volumes: {cache: {}, store: {}}"#
+            .into(),
+    ];
+    let vars = [
+        ("SOURCE".into(), "store".into()),
+        ("PORT".into(), "80".into()),
+    ]
+    .into();
+    let plan = document::parse(&files, &vars).unwrap();
+    assert_eq!(
+        plan.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+        ["web", "db", "app"]
+    );
+    let app = &plan[2];
+    assert_eq!(app.command.as_ref().unwrap(), &["new"]);
+    assert_eq!(app.image, "docker.io/library/alpine:3.23");
+    assert_eq!(app.env, ["FIRST=a", "LAST=b", "MODE=final"]);
+    assert_eq!(app.ports, [(80, 0), (81, 18081), (82, 0)].into());
+    assert_eq!(app.mounts.len(), 2);
+    assert_eq!(app.mounts[0].target(), Some("/data"));
+    assert!(std::sync::Arc::ptr_eq(
+        &app.mounts[0].managed.as_ref().unwrap().0,
+        &plan[1].mounts[0].managed.as_ref().unwrap().0
+    ));
+}
+
+#[test]
+fn rejects_hidden_settings_and_invalid_merged_graphs() {
+    let last = "services: {app: {image: docker.io/library/alpine:3.23, command: [ok], environment: {A: ok}, ports: ['80']}}";
+    for field in [
+        "image: '$UNSET'",
+        "image: 42",
+        "image: alpine",
+        "command: false",
+        "command: [42]",
+        "command: [!reset ok]",
+        "command: !override [ok]",
+        "environment: {A: false}",
+        "environment: {'$KEY': value}",
+        "ports: ['127.0.0.1:1234:80']",
+        "volumes: ['v:/a', 'w:/a']",
+        "depends_on: [db, db]",
+        "network_mode: host",
+        "build: .",
+    ] {
+        let files = [format!("services: {{app: {{{field}}}}}"), last.into()];
+        assert!(
+            document::parse(&files, &[("KEY".into(), "A".into())].into()).is_none(),
+            "{field}"
+        );
+    }
+    let base = "services: {app: {depends_on: [db], ports: ['127.0.0.1:18080:80']}}";
+    for db in [
+        "depends_on: [app]",
+        "ports: ['127.0.0.1:18080:90']",
+        "volumes: ['missing:/data']",
+    ] {
+        let files = [
+            base.into(),
+            "services: {app: {image: docker.io/library/alpine:3.23}}".into(),
+            format!("services: {{db: {{image: docker.io/library/alpine:3.23, {db}}}}}"),
+        ];
+        assert!(document::parse(&files, &HashMap::new()).is_none());
+    }
+    assert!(parse("services: {app: {command: [ok]}}").is_none());
+    assert!(parse(&format!("\u{feff}%YAML 1.2\n---\n{last}")).is_none());
+    assert!(parse(&format!("# comment\r%YAML 1.2\r---\r{last}")).is_none());
+    assert!(parse(&format!(
+        "services: {{app: {{image: docker.io/library/alpine:3.23, environment: {{{}}}}}}}",
+        (0..2050)
+            .map(|i| format!("A{i}: v"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
+    .is_none());
+}
+
+#[test]
+fn merged_lists_and_services_keep_their_limits() {
+    let ports = (1..=64)
+        .map(|i| format!("'{i}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let base =
+        format!("services: {{app: {{image: docker.io/library/alpine:3.23, ports: [{ports}]}}}}");
+    assert!(parse(&base).is_some());
+    assert!(document::parse(
+        &[base, "services: {app: {ports: ['65']}}".into()],
+        &HashMap::new()
+    )
+    .is_none());
+    let mut services = String::from("services:\n");
+    for i in 0..16 {
+        services.push_str(&format!(
+            "  s{i}: {{image: docker.io/library/alpine:3.23}}\n"
+        ));
+    }
+    assert!(parse(&services).is_some());
+    assert!(document::parse(
+        &[
+            services,
+            "services: {extra: {image: docker.io/library/alpine:3.23}}".into()
+        ],
+        &HashMap::new()
+    )
+    .is_none());
+}
+
+fn expression(expr: &str, vars: &HashMap<String, String>) -> Option<String> {
+    let file = format!(
+        "services: {{app: {{image: docker.io/library/alpine:3.23, command: [echo, '{expr}']}}}}"
+    );
+    let mut plan = document::parse(&[file], vars)?;
+    plan[0].command.as_mut()?.pop()
+}
+
+#[test]
+fn expands_selected_words_once_without_reparsing() {
+    let vars = [
+        ("A".into(), "set".into()),
+        ("E".into(), String::new()),
+        ("TEXT".into(), "[true, $A]: #fragment".into()),
+    ]
+    .into();
+    for (expr, expected) in [
+        ("$A/${A}é/$$A/$${E}", "set/seté/$A/${E}"),
+        ("${A:-no}", "set"),
+        ("${E-default}", ""),
+        ("${E:-default}", "default"),
+        ("${M-default}", "default"),
+        ("${A?no}", "set"),
+        ("${A:?no}", "set"),
+        ("${E?no}", ""),
+        ("${M+yes}", ""),
+        ("${A+yes}", "yes"),
+        ("${E+yes}", "yes"),
+        ("${E:+yes}", ""),
+        ("${M:-${E:-${A:+$A}}}", "set"),
+        ("${A:-${M:?secret}}", "set"),
+        ("${M:+$M}", ""),
+        ("$TEXT", "[true, $A]: #fragment"),
+        ("${M:-true}", "true"),
+        ("${M:-$${B}}", "${B}"),
+        ("${A:-$${B}}", "set"),
+    ] {
+        assert_eq!(expression(expr, &vars).as_deref(), Some(expected), "{expr}");
+    }
+    for expr in [
+        "$",
+        "$1",
+        "${}",
+        "${A",
+        "${A:-x",
+        "${A:bad}",
+        "${A/x/y}",
+        "${A:-${bad!}}",
+        "$PATH",
+        "${M?secret}",
+        "${E:?secret}",
+        "${M:-$M}",
+    ] {
+        assert!(expression(expr, &vars).is_none(), "{expr}");
+    }
+}
+
+#[test]
+fn bounds_expansion_across_files_and_overridden_fields() {
+    let vars = [("X".into(), "x".repeat(4096))].into();
+    assert!(expression("$X", &vars).is_some());
+    assert!(expression("$X!", &vars).is_none());
+    let nested = |depth| format!("{}ok{}", "${M:-".repeat(depth), "}".repeat(depth));
+    assert!(expression(&nested(8), &vars).is_some());
+    assert!(expression(&nested(9), &vars).is_none());
+    let file = format!(
+        "services: {{app: {{image: docker.io/library/alpine:3.23, command: [echo{}]}}}}",
+        ", '$X'".repeat(8)
+    );
+    assert!(document::parse(&[file.clone(), file], &vars).is_none());
+    for (key, value) in [
+        ("X", "x".repeat(4097)),
+        ("X", "bad\nvalue".into()),
+        ("bad-key", String::new()),
+    ] {
+        assert!(expression("ok", &[(key.into(), value)].into()).is_none());
+    }
+    let large = (0..16)
+        .map(|i| (format!("K{i}"), "x".repeat(4096)))
+        .collect();
+    assert!(expression("ok", &large).is_none());
+}
 
 #[test]
 fn accepts_tracked_fixture_and_literal_project() {
@@ -36,7 +306,7 @@ volumes: {cache: {}}
 async fn late_cleanup_options_cannot_override_a_pending_receipt() {
     for complete in [true, false] {
         let mut stack = super::DockerCompose::new(std::sync::Arc::new(
-            super::client::ComposeClient::Native("project.yml".into()),
+            super::client::ComposeClient::Native(vec!["project.yml".into()]),
         ));
         let (send, receipt) = tokio::sync::oneshot::channel();
         stack.native_cleanup = Some(Ok(receipt));

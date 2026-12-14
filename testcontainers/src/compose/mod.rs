@@ -250,9 +250,9 @@ impl DockerCompose {
     /// Start the docker compose and discover all services
     pub async fn up(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        if let client::ComposeClient::Native(path) = self.client.as_ref() {
-            let path = path.clone();
-            let (client, services) = native::up(self, &path).await?;
+        if let client::ComposeClient::Native(paths) = self.client.as_ref() {
+            let paths = paths.clone();
+            let (client, services) = native::up(self, &paths).await?;
             self.services = services;
             self.docker_client = Some(client);
             return Ok(());
