@@ -327,6 +327,11 @@ let mut compose = DockerCompose::with_containerised_client(&["docker-compose.yml
 compose.up().await?;
 ```
 
+The containerised client uses the resolved Docker endpoint. It requires a Unix
+socket whose absolute path is also accessible on the Docker daemon host, where
+the helper container's bind mount is resolved. TCP and named-pipe endpoints are
+not supported in this mode.
+
 **Benefits:**
 - No local Docker CLI installation needed
 - Consistent compose version across environments

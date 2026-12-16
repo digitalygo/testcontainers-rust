@@ -4,7 +4,7 @@ use tokio::sync::Mutex;
 
 use crate::core::{
     client::{Client, ClientError},
-    env::ConfigurationError,
+    env::{self, ConfigurationError},
 };
 
 pub(crate) fn podman_selected() -> Result<bool, ClientError> {
@@ -52,19 +52,30 @@ impl Client {
             #[cfg(not(target_os = "linux"))]
             return Err(ClientError::UnsupportedPodman("non-Linux host"));
         }
+        let (client, ()) = Self::lazy_docker_client(|_| Ok(())).await?;
+        Ok(client)
+    }
+
+    /// Validate or prepare a Docker-only operation against the same configuration used by
+    /// the client, before negotiating a new connection.
+    pub(crate) async fn lazy_docker_client<T>(
+        prepare: impl FnOnce(&env::Config) -> Result<T, ClientError>,
+    ) -> Result<(Arc<Self>, T), ClientError> {
         let mut guard = DOCKER_CLIENT
             .get_or_init(|| Mutex::new(Weak::new()))
             .lock()
             .await;
-        let maybe_client = guard.upgrade();
 
-        if let Some(client) = maybe_client {
-            Ok(client)
+        if let Some(client) = guard.upgrade() {
+            let prepared = prepare(&client.config)?;
+            Ok((client, prepared))
         } else {
-            let client = Arc::new(Client::new().await?);
+            let mut config = env::Config::load::<env::Os>().await?;
+            config.resolve_docker_host();
+            let prepared = prepare(&config)?;
+            let client = Arc::new(Client::new_with_config(config).await?);
             *guard = Arc::downgrade(&client);
-
-            Ok(client)
+            Ok((client, prepared))
         }
     }
 }

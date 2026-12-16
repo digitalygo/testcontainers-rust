@@ -193,12 +193,8 @@ impl Client {
         !matches!(self.backend, Backend::Docker(_))
     }
 
-    async fn new() -> Result<Client, ClientError> {
-        let config = env::Config::load::<env::Os>().await?;
-        Self::new_with_config(config).await
-    }
-
-    pub(crate) async fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
+    pub(crate) async fn new_with_config(mut config: env::Config) -> Result<Client, ClientError> {
+        config.resolve_docker_host();
         let bollard = bollard_client::init(&config).map_err(ClientError::Init)?;
         let bollard = bollard
             .negotiate_version()

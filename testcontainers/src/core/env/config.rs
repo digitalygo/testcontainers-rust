@@ -203,6 +203,13 @@ impl Config {
             })
     }
 
+    /// Keep a discovered endpoint fixed for the lifetime of a Docker client.
+    pub(crate) fn resolve_docker_host(&mut self) {
+        if self.tc_host.is_none() && self.host.is_none() {
+            self.host = Some(self.docker_host().into_owned());
+        }
+    }
+
     /// The host on which containers' exposed ports are reachable, from the
     /// `TESTCONTAINERS_HOST_OVERRIDE` environment variable.
     ///
