@@ -1,6 +1,6 @@
 use std::{env, process::Command};
 
-use testcontainers::{core::IntoContainerPort, runners::AsyncRunner, GenericImage, ImageExt};
+use testcontainers::{core::{IntoContainerPort, Mount}, runners::AsyncRunner, GenericImage, ImageExt};
 
 #[tokio::test]
 async fn external_db_smoke() {
@@ -9,9 +9,15 @@ async fn external_db_smoke() {
     let image = env::var("TC_DB_IMAGE").unwrap();
     let (repo, tag) = image.rsplit_once(':').unwrap();
     let secret = env::var("TC_DB_SECRET").unwrap();
+    let data_dir = match kind.as_str() {
+        "redis" => "/data",
+        "postgres" => "/var/lib/postgresql/data",
+        _ => panic!("unsupported database"),
+    };
     let image = GenericImage::new(repo, tag)
         .with_exposed_port(port.tcp())
-        .with_container_name(env::var("TC_DB_NAME").unwrap());
+        .with_container_name(env::var("TC_DB_NAME").unwrap())
+        .with_mount(Mount::managed_volume(data_dir));
     let image = if kind == "redis" {
         image.with_cmd(["redis-server", "--requirepass", secret.as_str()])
     } else {
