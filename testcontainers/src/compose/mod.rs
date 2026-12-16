@@ -15,6 +15,8 @@ use crate::{
 
 mod client;
 mod error;
+#[cfg(target_os = "linux")]
+mod native;
 
 pub use error::{ComposeError, Result};
 
@@ -138,6 +140,8 @@ pub struct DockerCompose {
     project_name: String,
     client: Arc<client::ComposeClient>,
     docker_client: Option<Arc<Client>>,
+    #[cfg(target_os = "linux")]
+    native_cleanup: Option<native::Completion>,
     remove_volumes: bool,
     remove_images: bool,
     build: bool,
@@ -157,7 +161,7 @@ impl std::fmt::Debug for DockerCompose {
             .field("remove_volumes", &self.remove_volumes)
             .field("remove_images", &self.remove_images)
             .field("services", &self.services.keys())
-            .field("env_vars", &self.env_vars)
+            .field("env_vars", &self.env_vars.len())
             .field("wait_strategies", &self.wait_strategies.keys())
             .finish()
     }
@@ -209,7 +213,9 @@ impl DockerCompose {
 
     /// Create a new docker compose with automatic client selection.
     ///
-    /// The local client is selected when `docker compose` is available, otherwise the
+    /// On Linux, `TESTCONTAINERS_PROVIDER=podman` selects the restricted native
+    /// subset for tagged images and local build contexts without probing Docker. Otherwise the local client
+    /// is selected when `docker compose` is available, or the
     /// containerised client is used.
     ///
     /// ```rust,no_run
@@ -227,6 +233,11 @@ impl DockerCompose {
     /// ```
     pub async fn with_auto_client(options: impl Into<AutoComposeOptions>) -> Result<Self> {
         let (local, containerised) = options.into().into_parts();
+        #[cfg(target_os = "linux")]
+        if crate::core::client::podman_selected()? {
+            return native::project(local, containerised);
+        }
+        crate::core::client::require_docker("Docker Compose")?;
         if local_compose_available().await {
             let client = Arc::new(client::ComposeClient::new_local(local.into_parts()));
             Ok(Self::new(client))
@@ -238,6 +249,14 @@ impl DockerCompose {
 
     /// Start the docker compose and discover all services
     pub async fn up(&mut self) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        if let client::ComposeClient::Native(paths) = self.client.as_ref() {
+            let paths = paths.clone();
+            let (client, services) = native::up(self, &paths).await?;
+            self.services = services;
+            self.docker_client = Some(client);
+            return Ok(());
+        }
         self.client
             .up(client::UpCommand {
                 project_name: self.project_name.clone(),
@@ -328,6 +347,18 @@ impl DockerCompose {
             return Ok(());
         }
 
+        #[cfg(target_os = "linux")]
+        if matches!(self.client.as_ref(), client::ComposeClient::Native(_)) {
+            self.dropped = true;
+            self.services.clear();
+            if let Some(client) = self.docker_client.take() {
+                self.native_cleanup = Some(client.close_project());
+            }
+            if let Some(receipt) = self.native_cleanup.take() {
+                native::down(receipt).await?;
+            }
+            return Ok(());
+        }
         self.client
             .down(client::DownCommand {
                 project_name: self.project_name.clone(),
@@ -343,7 +374,9 @@ impl DockerCompose {
         Ok(())
     }
 
-    /// Build images before starting services (default: false)
+    /// Build images before starting services (default: false).
+    /// Native Podman always builds private outputs for `build` services. Setting
+    /// this to true requires at least one such service.
     pub fn with_build(mut self, build: bool) -> Self {
         self.build = build;
         self
@@ -365,14 +398,34 @@ impl DockerCompose {
         self
     }
 
-    /// Remove volumes when dropping the docker compose or not (removed by default)
+    #[cfg(target_os = "linux")]
+    fn native_cleanup_fixed(&self) -> bool {
+        matches!(self.client.as_ref(), client::ComposeClient::Native(_))
+            && (self.docker_client.is_some() || self.native_cleanup.is_some())
+    }
+
+    /// Remove volumes when dropping the docker compose or not (removed by default).
+    /// Native Podman requires removal at `up()`. After allocation, requests to
+    /// keep volumes log a warning and have no effect, including on `down()`.
     pub fn with_remove_volumes(&mut self, remove_volumes: bool) -> &mut Self {
+        #[cfg(target_os = "linux")]
+        if !remove_volumes && self.native_cleanup_fixed() {
+            log::warn!("native Compose cleanup is fixed: project volumes will still be removed");
+            return self;
+        }
         self.remove_volumes = remove_volumes;
         self
     }
 
-    /// Remove images when dropping the docker compose or not
+    /// Remove images when dropping the docker compose or not.
+    /// Native Podman rejects true at `up()` and ignores later changes. It
+    /// preserves caller images and cleans up only verified private build outputs.
     pub fn with_remove_images(&mut self, remove_images: bool) -> &mut Self {
+        #[cfg(target_os = "linux")]
+        if remove_images && self.native_cleanup_fixed() {
+            log::warn!("native Compose cleanup is fixed: caller images will still be kept");
+            return self;
+        }
         self.remove_images = remove_images;
         self
     }
@@ -384,6 +437,8 @@ impl DockerCompose {
             project_name,
             client,
             docker_client: None,
+            #[cfg(target_os = "linux")]
+            native_cleanup: None,
             remove_volumes: true,
             remove_images: false,
             build: false,
@@ -403,6 +458,14 @@ impl Drop for DockerCompose {
             return;
         }
 
+        // A retained exec result must not postpone project cleanup.
+        #[cfg(target_os = "linux")]
+        if matches!(self.client.as_ref(), client::ComposeClient::Native(_)) {
+            if let Some(client) = self.docker_client.take() {
+                let _ = client.close_project();
+            }
+            return;
+        }
         let project_name = self.project_name.clone();
         let client = self.client.clone();
         let rmi = self.remove_images;

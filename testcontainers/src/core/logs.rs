@@ -63,6 +63,7 @@ pub(crate) struct WaitingStreamWrapper {
     inner: BoxStream<'static, Result<Bytes, io::Error>>,
     cache: Vec<Result<Bytes, io::Error>>,
     enable_cache: bool,
+    diagnostics: bool,
 }
 
 impl WaitingStreamWrapper {
@@ -71,7 +72,14 @@ impl WaitingStreamWrapper {
             inner: stream,
             cache: vec![],
             enable_cache: false,
+            diagnostics: true,
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "docker-compose"))]
+    pub(crate) fn without_diagnostics(mut self) -> Self {
+        self.diagnostics = false;
+        self
     }
 
     pub fn enable_cache(mut self) -> Self {
@@ -88,7 +96,9 @@ impl WaitingStreamWrapper {
         let mut messages = Vec::new();
         let mut found_times: usize = 0;
         while let Some(message) = self.inner.next().await.transpose()? {
-            messages.push(message.clone());
+            if self.diagnostics {
+                messages.push(message.clone());
+            }
             if self.enable_cache {
                 self.cache.push(Ok(message.clone()));
             }
@@ -97,20 +107,24 @@ impl WaitingStreamWrapper {
             for _ in find_iter {
                 found_times += 1; // can't overflow, because of check below
                 if found_times == times {
-                    log::debug!(
-                        "Message found {times} times after comparing {} lines",
-                        messages.len()
-                    );
+                    if self.diagnostics {
+                        log::debug!(
+                            "Message found {times} times after comparing {} lines",
+                            messages.len()
+                        );
+                    }
                     return Ok(());
                 }
             }
         }
 
-        log::warn!(
-            "Failed to find message '{}' {times} times after comparing {} lines.",
-            String::from_utf8_lossy(message.as_ref()),
-            messages.len()
-        );
+        if self.diagnostics {
+            log::warn!(
+                "Failed to find message '{}' {times} times after comparing {} lines.",
+                String::from_utf8_lossy(message.as_ref()),
+                messages.len()
+            );
+        }
         Err(WaitLogError::EndOfStream(messages))
     }
 
@@ -135,6 +149,48 @@ impl fmt::Debug for WaitingStreamWrapper {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", feature = "docker-compose"))]
+    #[tokio::test]
+    async fn native_wait_releases_frames_and_counts_late_matches() {
+        let noise = Bytes::from(vec![b'x'; 4096]);
+        let frames = (0..256).map(move |_| {
+            assert!(noise.is_unique(), "previous frame still retained");
+            Ok(noise.clone())
+        });
+        let stream = frames.chain([Ok("ready ready".into()), Ok("ready".into())]);
+        let mut logs =
+            WaitingStreamWrapper::new(futures::stream::iter(stream).boxed()).without_diagnostics();
+        logs.wait_for_message("ready", 3).await.unwrap();
+        assert!(logs.cache.is_empty());
+    }
+
+    #[cfg(all(target_os = "linux", feature = "docker-compose"))]
+    #[tokio::test]
+    async fn native_wait_omits_even_empty_frames_on_eof() {
+        let frames = (0..256)
+            .map(|_| Ok(Bytes::new()))
+            .chain([Ok("other".into())]);
+        let mut logs =
+            WaitingStreamWrapper::new(futures::stream::iter(frames).boxed()).without_diagnostics();
+        let Err(WaitLogError::EndOfStream(messages)) = logs.wait_for_message("ready", 1).await
+        else {
+            panic!("expected end of stream");
+        };
+        assert_eq!(messages.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn ordinary_wait_keeps_diagnostics_and_exec_replay() {
+        let stream = futures::stream::iter([Ok("other".into())]).boxed();
+        let mut logs = WaitingStreamWrapper::new(stream).enable_cache();
+        let Err(WaitLogError::EndOfStream(messages)) = logs.wait_for_message("ready", 1).await
+        else {
+            panic!("expected end of stream");
+        };
+        assert_eq!(messages, ["other"]);
+        assert_eq!(logs.into_inner().next().await.unwrap().unwrap(), "other");
+    }
 
     #[tokio::test]
     async fn given_logs_when_line_contains_message_should_find_it() {

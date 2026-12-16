@@ -208,7 +208,9 @@ where
         self.raw.docker_client().rm(self.id()).await?;
 
         #[cfg(feature = "watchdog")]
-        crate::watchdog::unregister(self.id());
+        if !self.docker_client().is_podman() {
+            crate::watchdog::unregister(self.id());
+        }
 
         self.dropped = true;
         Ok(())
@@ -274,14 +276,16 @@ where
                 log::trace!("Drop was called for container {id}, cleaning up");
                 match command {
                     env::Command::Remove => {
-                        if let Err(e) = client.rm(&id).await {
+                        if let Err(e) = client.cleanup(&id).await {
                             log::error!("Failed to remove container on drop: {}", e);
                         }
                     }
                     env::Command::Keep => {}
                 }
                 #[cfg(feature = "watchdog")]
-                crate::watchdog::unregister(&id);
+                if !client.is_podman() {
+                    crate::watchdog::unregister(&id);
+                }
 
                 log::debug!("Container {id} was successfully dropped");
             };

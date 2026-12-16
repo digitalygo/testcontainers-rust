@@ -50,6 +50,13 @@ ferroid = { version = "3", features = ["ulid", "thread-rng", "base32"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1.8.0", features = ["v4"], optional = true }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+yaml-rust2 = { version = "0.13.2", optional = true, default-features = false }
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+rustix = { version = "1", features = ["fs", "process"] }
+
 [target.'cfg(unix)'.dependencies]
 signal-hook = { version = "0.4", optional = true }
 
@@ -66,7 +73,7 @@ properties-config = ["serde-java-properties"]
 reusable-containers = []
 device-requests = []
 host-port-exposure = ["dep:russh", "russh/ring"]
-docker-compose = ["dep:docker-compose-types", "dep:uuid"]
+docker-compose = ["dep:docker-compose-types", "dep:uuid", "dep:yaml-rust2"]
 
 [dev-dependencies]
 anyhow = "1.0.86"

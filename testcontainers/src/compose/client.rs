@@ -6,6 +6,8 @@ pub(super) mod containerised;
 pub(super) mod local;
 
 pub(super) enum ComposeClient {
+    #[cfg(target_os = "linux")]
+    Native(Vec<PathBuf>),
     Local(local::LocalComposeCli),
     Containerised(Box<containerised::ContainerisedComposeCli>),
 }
@@ -16,6 +18,7 @@ impl ComposeClient {
     }
 
     pub(super) async fn new_containerised(options: ContainerisedComposeOptions) -> Result<Self> {
+        crate::core::client::require_docker("Docker Compose")?;
         Ok(ComposeClient::Containerised(Box::new(
             containerised::ContainerisedComposeCli::new(options).await?,
         )))
@@ -44,14 +47,20 @@ pub(super) trait ComposeInterface {
 
 impl ComposeInterface for ComposeClient {
     async fn up(&self, command: UpCommand) -> Result<()> {
+        crate::core::client::require_docker("Docker Compose")?;
         match self {
+            #[cfg(target_os = "linux")]
+            ComposeClient::Native(_) => Err(super::native::unsupported()),
             ComposeClient::Local(client) => client.up(command).await,
             ComposeClient::Containerised(client) => client.up(command).await,
         }
     }
 
     async fn down(&self, command: DownCommand) -> Result<()> {
+        crate::core::client::require_docker("Docker Compose")?;
         match self {
+            #[cfg(target_os = "linux")]
+            ComposeClient::Native(_) => Err(super::native::unsupported()),
             ComposeClient::Local(client) => client.down(command).await,
             ComposeClient::Containerised(client) => client.down(command).await,
         }
@@ -61,6 +70,8 @@ impl ComposeInterface for ComposeClient {
 impl fmt::Debug for ComposeClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(target_os = "linux")]
+            ComposeClient::Native(_) => write!(f, "NativePodman"),
             ComposeClient::Local(_) => write!(f, "LocalComposeCli"),
             ComposeClient::Containerised(_) => write!(f, "ContainerisedComposeCli"),
         }

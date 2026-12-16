@@ -20,10 +20,10 @@ use bollard::{
     query_parameters::{
         BuildImageOptionsBuilder, BuilderVersion, CreateContainerOptions,
         CreateImageOptionsBuilder, DownloadFromContainerOptionsBuilder, InspectContainerOptions,
-        InspectContainerOptionsBuilder, InspectImageOptions, InspectNetworkOptions,
-        InspectNetworkOptionsBuilder, ListContainersOptionsBuilder, ListNetworksOptions,
-        LogsOptionsBuilder, RemoveContainerOptionsBuilder, StartContainerOptions,
-        StopContainerOptionsBuilder, UploadToContainerOptionsBuilder,
+        InspectImageOptions, InspectNetworkOptions, InspectNetworkOptionsBuilder,
+        ListContainersOptionsBuilder, ListNetworksOptions, LogsOptionsBuilder,
+        RemoveContainerOptionsBuilder, StartContainerOptions, StopContainerOptionsBuilder,
+        UploadToContainerOptionsBuilder,
     },
     Docker,
 };
@@ -54,8 +54,16 @@ use crate::core::{
 mod bollard_client;
 mod exec;
 mod factory;
-
+#[cfg(target_os = "linux")]
+mod podman;
+#[cfg(target_os = "linux")]
+mod podman_cleanup;
 pub use factory::docker_client_instance;
+#[cfg(all(feature = "docker-compose", target_os = "linux"))]
+pub(crate) use factory::podman_selected;
+#[cfg(any(feature = "docker-compose", feature = "host-port-exposure"))]
+pub(crate) use factory::require_docker;
+pub(crate) use factory::require_managed_podman;
 
 static IN_A_CONTAINER: OnceCell<bool> = OnceCell::const_new();
 
@@ -85,6 +93,10 @@ async fn is_in_container() -> bool {
 // Mostly wrapper around bollard errors, because they are not very user-friendly.
 #[derive(Debug, thiserror::Error)]
 pub enum ClientError {
+    #[error("unsupported by native rootless Podman: {0}")]
+    UnsupportedPodman(&'static str),
+    #[error("native Podman Libpod: {0}")]
+    Podman(#[from] io::Error),
     #[error(transparent)]
     NetworkConfiguration(#[from] crate::core::NetworkConfigurationError),
     #[error(transparent)]
@@ -159,22 +171,39 @@ pub(crate) struct ContainerInfo {
 /// The internal client.
 pub(crate) struct Client {
     pub(crate) config: env::Config,
-    bollard: Docker,
+    backend: Backend,
+}
+
+enum Backend {
+    Docker(Docker),
+    #[cfg(target_os = "linux")]
+    Podman(podman::Podman),
 }
 
 impl Client {
-    async fn new() -> Result<Client, ClientError> {
-        let config = env::Config::load::<env::Os>().await?;
-        Self::new_with_config(config).await
+    fn docker(&self) -> Result<&Docker, ClientError> {
+        match &self.backend {
+            Backend::Docker(client) => Ok(client),
+            #[cfg(target_os = "linux")]
+            Backend::Podman(_) => Err(ClientError::UnsupportedPodman("raw Docker client")),
+        }
     }
 
-    pub(crate) async fn new_with_config(config: env::Config) -> Result<Client, ClientError> {
+    pub(crate) fn is_podman(&self) -> bool {
+        !matches!(self.backend, Backend::Docker(_))
+    }
+
+    pub(crate) async fn new_with_config(mut config: env::Config) -> Result<Client, ClientError> {
+        config.resolve_docker_host();
         let bollard = bollard_client::init(&config).map_err(ClientError::Init)?;
         let bollard = bollard
             .negotiate_version()
             .await
             .map_err(ClientError::Init)?;
-        Ok(Client { config, bollard })
+        Ok(Client {
+            config,
+            backend: Backend::Docker(bollard),
+        })
     }
 
     pub(crate) fn stdout_logs(&self, id: &str, follow: bool) -> RawLogStream {
@@ -211,7 +240,11 @@ impl Client {
     }
 
     pub(crate) async fn inspect(&self, id: &str) -> Result<ContainerInspectResponse, ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.inspect(id).await;
+        }
+        self.docker()?
             .inspect_container(id, None::<InspectContainerOptions>)
             .await
             .map_err(ClientError::InspectContainer)
@@ -234,14 +267,26 @@ impl Client {
             .filters(&filters)
             .build();
 
-        self.bollard
+        self.docker()?
             .list_containers(Some(options))
             .await
             .map_err(ClientError::ListContainers)
     }
 
+    pub(crate) async fn cleanup(&self, id: &str) -> Result<(), ClientError> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.remove(id, true).await;
+        }
+        self.rm(id).await
+    }
+
     pub(crate) async fn rm(&self, id: &str) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.remove(id, false).await;
+        }
+        self.docker()?
             .remove_container(
                 id,
                 Some(
@@ -260,7 +305,11 @@ impl Client {
         id: &str,
         timeout_seconds: Option<i32>,
     ) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.stop(id, timeout_seconds).await;
+        }
+        self.docker()?
             .stop_container(
                 id,
                 timeout_seconds.map(|t| StopContainerOptionsBuilder::new().t(t).build()),
@@ -271,7 +320,11 @@ impl Client {
     }
 
     pub(crate) async fn start(&self, id: &str) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.action(id, "start").await;
+        }
+        self.docker()?
             .start_container(id, None::<StartContainerOptions>)
             .await
             .map(|_| ())
@@ -279,14 +332,22 @@ impl Client {
     }
 
     pub(crate) async fn pause(&self, id: &str) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.action(id, "pause").await;
+        }
+        self.docker()?
             .pause_container(id)
             .await
             .map_err(ClientError::PauseContainer)
     }
 
     pub(crate) async fn unpause(&self, id: &str) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.action(id, "unpause").await;
+        }
+        self.docker()?
             .unpause_container(id)
             .await
             .map_err(ClientError::UnpauseContainer)
@@ -298,6 +359,10 @@ impl Client {
         cmd: Vec<String>,
         env_vars: std::collections::HashMap<String, String>,
     ) -> Result<ExecResult, ClientError> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.exec(container_id, cmd, env_vars).await;
+        }
         let env = if env_vars.is_empty() {
             None
         } else {
@@ -318,13 +383,13 @@ impl Client {
         };
 
         let exec = self
-            .bollard
+            .docker()?
             .create_exec(container_id, config)
             .await
             .map_err(ClientError::InitExec)?;
 
         let res = self
-            .bollard
+            .docker()?
             .start_exec(
                 &exec.id,
                 Some(StartExecOptions {
@@ -356,7 +421,11 @@ impl Client {
         &self,
         exec_id: &str,
     ) -> Result<ExecInspectResponse, ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.inspect_exec(exec_id).await;
+        }
+        self.docker()?
             .inspect_exec(exec_id)
             .await
             .map_err(ClientError::InspectExec)
@@ -383,7 +452,11 @@ impl Client {
             .tail("all")
             .build();
 
-        self.bollard.logs(container_id, Some(options)).into()
+        match &self.backend {
+            Backend::Docker(client) => client.logs(container_id, Some(options)).into(),
+            #[cfg(target_os = "linux")]
+            Backend::Podman(p) => p.logs(container_id, options.stdout, options.stderr, follow),
+        }
     }
 
     /// Connects a container to an additional network with endpoint-local aliases.
@@ -393,7 +466,11 @@ impl Client {
         container: &str,
         aliases: &[String],
     ) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.connect(network, container, aliases).await;
+        }
+        self.docker()?
             .connect_network(
                 network,
                 bollard::models::NetworkConnectRequest {
@@ -411,7 +488,7 @@ impl Client {
     /// Creates a network with given name and returns an ID.
     pub(crate) async fn create_network(&self, name: &str) -> Result<String, ClientError> {
         let network = self
-            .bollard
+            .docker()?
             .create_network(NetworkCreateRequest {
                 name: name.to_owned(),
                 ..Default::default()
@@ -424,7 +501,11 @@ impl Client {
 
     /// Inspects a network
     pub(crate) async fn inspect_network(&self, name: &str) -> Result<NetworkInspect, ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.inspect_network(name).await;
+        }
+        self.docker()?
             .inspect_network(name, Some(InspectNetworkOptionsBuilder::new().build()))
             .await
             .map_err(ClientError::InspectNetwork)
@@ -434,8 +515,21 @@ impl Client {
         &self,
         options: Option<CreateContainerOptions>,
         config: ContainerCreateBody,
+        _managed: bool,
+        _explicit_volumes: &[String],
     ) -> Result<String, ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p
+                .create(
+                    options.unwrap_or_default(),
+                    config,
+                    _managed,
+                    _explicit_volumes,
+                )
+                .await;
+        }
+        self.docker()?
             .create_container(options, config)
             .await
             .map(|res| res.id)
@@ -443,7 +537,11 @@ impl Client {
     }
 
     pub(crate) async fn start_container(&self, container_id: &str) -> Result<(), ClientError> {
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.action(container_id, "start").await;
+        }
+        self.docker()?
             .start_container(container_id, None::<StartContainerOptions>)
             .await
             .map(|_| ())
@@ -467,7 +565,11 @@ impl Client {
             .await
             .map_err(ClientError::CopyToContainerError)?;
 
-        self.bollard
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.upload(&container_id, tar).await;
+        }
+        self.docker()?
             .upload_to_container(&container_id, Some(options), body_full(tar))
             .await
             .map_err(ClientError::UploadToContainerError)
@@ -487,8 +589,15 @@ impl Client {
             .path(container_path.as_ref())
             .build();
 
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            let reader = p.download(container_id, container_path.as_ref()).await?;
+            return Self::extract_file_entry(reader, target)
+                .await
+                .map_err(ClientError::CopyFromContainerError);
+        }
         let stream = self
-            .bollard
+            .docker()?
             .download_from_container(container_id, Some(options))
             .map_err(io::Error::other);
         let reader = StreamReader::new(stream);
@@ -637,12 +746,7 @@ impl Client {
         &self,
         container_id: &str,
     ) -> Result<bool, ClientError> {
-        let options = InspectContainerOptionsBuilder::new().size(false).build();
-        let container_info = self
-            .bollard
-            .inspect_container(container_id, Some(options))
-            .await
-            .map_err(ClientError::InspectContainer)?;
+        let container_info = self.inspect(container_id).await?;
 
         if let Some(state) = container_info.state {
             Ok(state.running.unwrap_or_default())
@@ -655,12 +759,7 @@ impl Client {
         &self,
         container_id: &str,
     ) -> Result<Option<i64>, ClientError> {
-        let options = InspectContainerOptionsBuilder::new().size(false).build();
-        let container_info = self
-            .bollard
-            .inspect_container(container_id, Some(options))
-            .await
-            .map_err(ClientError::InspectContainer)?;
+        let container_info = self.inspect(container_id).await?;
 
         let Some(state) = container_info.state else {
             return Ok(None);
@@ -681,8 +780,17 @@ impl Client {
             let lock = get_build_lock(descriptor).await;
             let _guard = lock.lock().await;
 
+            #[cfg(target_os = "linux")]
+            if let Backend::Podman(p) = &self.backend {
+                if p.image_exists(descriptor).await? {
+                    return Ok(());
+                }
+                return self
+                    .build_image_impl(descriptor, build_context, options)
+                    .await;
+            }
             match self
-                .bollard
+                .docker()?
                 .inspect_image(descriptor, None::<InspectImageOptions>)
                 .await
             {
@@ -723,6 +831,10 @@ impl Client {
             .await
             .map_err(ClientError::CopyToContainerError)?;
 
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.build(descriptor, tar, options).await;
+        }
         let session = ULID::now().encode();
 
         let mut builder = BuildImageOptionsBuilder::new()
@@ -742,7 +854,7 @@ impl Client {
         let credentials = None;
 
         let mut building =
-            self.bollard
+            self.docker()?
                 .build_image(build_options, credentials, Some(body_full(tar)));
 
         while let Some(result) = building.next().await {
@@ -770,6 +882,10 @@ impl Client {
         descriptor: &str,
         platform: Option<String>,
     ) -> Result<(), ClientError> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.pull(descriptor, platform.as_deref()).await;
+        }
         let pull_options = CreateImageOptionsBuilder::new()
             .from_image(descriptor)
             .platform(
@@ -781,7 +897,7 @@ impl Client {
 
         let credentials = self.credentials_for_image(descriptor).await;
         let mut pulling = self
-            .bollard
+            .docker()?
             .create_image(Some(pull_options), None, credentials);
         while let Some(result) = pulling.next().await {
             // if the image pull fails, try to pull the image for linux/amd64 platform instead
@@ -812,7 +928,7 @@ impl Client {
             .build();
         let credentials = self.credentials_for_image(descriptor).await;
         let mut pulling = self
-            .bollard
+            .docker()?
             .create_image(Some(pull_options), None, credentials);
         while let Some(result) = pulling.next().await {
             match result {
@@ -830,7 +946,7 @@ impl Client {
 
     pub(crate) async fn network_exists(&self, network: &str) -> Result<bool, ClientError> {
         let networks = self
-            .bollard
+            .docker()?
             .list_networks(None::<ListNetworksOptions>)
             .await
             .map_err(ClientError::ListNetworks)?;
@@ -841,7 +957,7 @@ impl Client {
     }
 
     pub(crate) async fn remove_network(&self, network: &str) -> Result<(), ClientError> {
-        self.bollard
+        self.docker()?
             .remove_network(network)
             .await
             .map_err(ClientError::RemoveNetwork)
@@ -852,6 +968,9 @@ impl Client {
             return Ok(host.clone());
         }
 
+        if self.is_podman() {
+            return Ok(url::Host::Ipv4(std::net::Ipv4Addr::LOCALHOST));
+        }
         let docker_host = &self.config.docker_host();
         let docker_host_url = Url::from_str(docker_host)
             .map_err(|e| ConfigurationError::InvalidDockerHost(e.to_string()))?;
@@ -866,7 +985,7 @@ impl Client {
             "unix" | "npipe" => {
                 if is_in_container().await {
                     let host = self
-                        .bollard
+                        .docker()?
                         .inspect_network("bridge", None::<InspectNetworkOptions>)
                         .await
                         .ok()
@@ -931,6 +1050,10 @@ impl Client {
         network: Option<&str>,
         labels: &HashMap<String, String>,
     ) -> Result<Option<ContainerInfo>, ClientError> {
+        #[cfg(target_os = "linux")]
+        if let Backend::Podman(p) = &self.backend {
+            return p.reusable(name, network, labels).await;
+        }
         let filters = [
             name.map(|value| ("name".to_string(), vec![value.to_string()])),
             network.map(|value| ("network".to_string(), vec![value.to_string()])),
@@ -953,7 +1076,7 @@ impl Client {
             .build();
 
         let containers = self
-            .bollard
+            .docker()?
             .list_containers(Some(options))
             .await
             .map_err(ClientError::ListContainers)?;
@@ -1142,11 +1265,11 @@ mod tests {
             });
             let client = Client {
                 config: env::Config::default(),
-                bollard: Docker::connect_with_http(
+                backend: Backend::Docker(Docker::connect_with_http(
                     &format!("http://{address}"),
                     5,
                     bollard::API_DEFAULT_VERSION,
-                )?,
+                )?),
             };
 
             let container = client
@@ -1197,7 +1320,7 @@ mod tests {
         // remove image if exists (it may already have another platform variant)
         let credentials = client.credentials_for_image(IMAGE).await;
         let _ = client
-            .bollard
+            .docker()?
             .remove_image(
                 IMAGE,
                 Option::<RemoveImageOptions>::None,
@@ -1208,7 +1331,7 @@ mod tests {
         client.pull_image(IMAGE, None).await?;
 
         let image = client
-            .bollard
+            .docker()?
             .inspect_image(IMAGE, None::<InspectImageOptions>)
             .await?;
 
@@ -1219,14 +1342,14 @@ mod tests {
         let client = Client::new_with_config(config).await?;
 
         client
-            .bollard
+            .docker()?
             .remove_image(IMAGE, Option::<RemoveImageOptions>::None, credentials)
             .await?;
 
         client.pull_image(IMAGE, None).await?;
 
         let image = client
-            .bollard
+            .docker()?
             .inspect_image(IMAGE, None::<InspectImageOptions>)
             .await?;
 

@@ -4,6 +4,7 @@
 pub struct Mount {
     access_mode: AccessMode,
     mount_type: MountType,
+    pub(crate) managed: Option<super::managed::Managed>,
     source: Option<String>,
     target: Option<String>,
     tmpfs_options: Option<MountTmpfsOptions>,
@@ -43,6 +44,7 @@ impl Mount {
         Self {
             access_mode: AccessMode::ReadWrite,
             mount_type: MountType::Bind,
+            managed: None,
             source: Some(host_path.into()),
             target: Some(container_path.into()),
             tmpfs_options: None,
@@ -58,9 +60,20 @@ impl Mount {
         Self {
             access_mode: AccessMode::ReadWrite,
             mount_type: MountType::Volume,
+            managed: None,
             source: Some(name.into()),
             target: Some(container_path.into()),
             tmpfs_options: None,
+        }
+    }
+
+    /// Requests a private volume in native Podman remove mode. Clone the mount
+    /// to share the same volume with another container in this session.
+    pub fn managed_volume(container_path: impl Into<String>) -> Self {
+        Self {
+            managed: Some(Default::default()),
+            source: None,
+            ..Self::volume_mount("", container_path)
         }
     }
 
@@ -73,6 +86,7 @@ impl Mount {
         Self {
             access_mode: AccessMode::ReadWrite,
             mount_type: MountType::Tmpfs,
+            managed: None,
             source: None,
             target: Some(container_path.into()),
             tmpfs_options: None,
